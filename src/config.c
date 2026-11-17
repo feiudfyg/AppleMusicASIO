@@ -2,14 +2,14 @@
 #include "log.h"
 
 AmbConfig g_cfg = {
-    AMB_MODE_AUTO,
-    1,
-    FALSE,
-    L"auto",
-    0,
-    20,
-    FALSE,
-    L""
+    .mode = AMB_MODE_AUTO,
+    .log_level = 1,
+    .volume_control = FALSE,
+    .asio_driver = L"auto",
+    .asio_buffer_frames = 0,
+    .wasapi_buffer_ms = 20,
+    .follow_source_rate = FALSE,
+    .wasapi_device = L""
 };
 
 static wchar_t g_ini_path[MAX_PATH] = L"";

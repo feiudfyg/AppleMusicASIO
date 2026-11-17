@@ -30,6 +30,7 @@ static HWND g_install;
 static HWND g_uninstall;
 static HFONT g_font;
 static BOOL g_installed;
+static BOOL g_saved_device_missing;
 static OutputChoice g_choices[MAX_DEVICES];
 static int g_choice_count;
 
@@ -353,7 +354,8 @@ static void RefreshDeviceList(const wchar_t* selected)
             if (!_wcsicmp(value, selected)) select = i;
         }
     }
-    if (select < 0 && g_choice_count > 0) select = 0;
+    g_saved_device_missing = selected && selected[0] && select < 0;
+    if (select < 0 && g_choice_count > 0 && !g_saved_device_missing) select = 0;
     if (select >= 0) SendMessageW(g_devices, LB_SETCURSEL, (WPARAM)select, 0);
 }
 
@@ -395,8 +397,9 @@ static void RefreshStatus(void)
 
     wchar_t text[512];
     _snwprintf_s(text, 512, _TRUNCATE,
-                 L"Status: %ls",
-                 g_installed ? L"Installed" : L"Not installed");
+                 L"Status: %ls%ls",
+                 g_installed ? L"Installed" : L"Not installed",
+                 g_saved_device_missing ? L"  Saved device unavailable" : L"");
     SetWindowTextW(g_status, text);
     _snwprintf_s(text, 512, _TRUNCATE,
                  L"Location: %ls", Setup_InstallDir());
@@ -424,7 +427,12 @@ static void InstallBridge(HWND hwnd)
         MessageBoxW(hwnd, message, L"Apple Music ASIO", MB_ICONERROR | MB_OK);
         return;
     }
-    Setup_SetDevice(selected);
+    if (!Setup_SetDevice(selected)) {
+        MessageBoxW(hwnd, L"Installed, but the selected device could not be saved. Run setup from the same account that uses Apple Music.",
+                    L"Apple Music ASIO", MB_ICONERROR | MB_OK);
+        RefreshStatus();
+        return;
+    }
     MessageBoxW(hwnd, message, L"Apple Music ASIO", MB_ICONINFORMATION | MB_OK);
     RefreshStatus();
 }

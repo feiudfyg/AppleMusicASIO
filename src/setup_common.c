@@ -626,7 +626,10 @@ BOOL Setup_Install(const wchar_t* mode, wchar_t* message, size_t count)
         SetMessage(message, count, L"Could not copy the setup package to the install folder.");
         return FALSE;
     }
-    CreateDesktopShortcut();
+    if (!CreateDesktopShortcut()) {
+        SetMessage(message, count, L"Could not create the public desktop shortcut.");
+        return FALSE;
+    }
 
     if (!Verifier_Install(source, message, count)) return FALSE;
 
@@ -649,8 +652,15 @@ BOOL Setup_Install(const wchar_t* mode, wchar_t* message, size_t count)
 
     UnregisterComServer();
     UnregisterEarlyProxy();
-    WriteRegString(HKEY_CURRENT_USER, AMB_SETUP_KEY, L"InstallDir", Setup_InstallDir());
-    if (mode && *mode) Setup_SetMode(mode);
+    if (!WriteRegString(HKEY_CURRENT_USER, AMB_SETUP_KEY, L"InstallDir",
+                        Setup_InstallDir())) {
+        SetMessage(message, count, L"Could not save the installation location.");
+        return FALSE;
+    }
+    if (mode && *mode && !Setup_SetMode(mode)) {
+        SetMessage(message, count, L"Could not save the output backend.");
+        return FALSE;
+    }
 
     wchar_t fix[512] = L"";
     if (!Setup_EnsurePreferencesJunction(TRUE, fix, 512) && fix[0]) {
@@ -702,6 +712,7 @@ BOOL Setup_Uninstall(wchar_t* message, size_t count)
     RemoveDirectoryW(root);
     RemoveDirectoryW(legacy);
     RegDeleteKeyW(HKEY_CURRENT_USER, AMB_SETUP_KEY);
-    SetMessage(message, count, L"Uninstalled. Restart Apple Music.");
+    SetMessage(message, count,
+               L"Uninstalled. The setup program and desktop shortcut remain for repair or reinstall. Restart Apple Music.");
     return TRUE;
 }
