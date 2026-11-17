@@ -1052,8 +1052,10 @@ void Stream_SuspendFake(Stream* s)
     if (!s) return;
     EnterCriticalSection(&s->lock);
     if (s->fake) {
-        s->started = FALSE;
         s->suspended = TRUE;
+        if (s->started && s->sink) s->sink->Stop(s->sink);
+        s->sink_started = FALSE;
+        s->started = FALSE;
         s->app_submitted = 0;
         s->app_clock_start.QuadPart = 0;
         s->clock_base = 0;
@@ -1071,8 +1073,10 @@ void Stream_SuspendCapture(Stream* s)
     if (!s) return;
     EnterCriticalSection(&s->lock);
     if (s->capture) {
-        s->started = FALSE;
         s->suspended = TRUE;
+        if (s->started && s->sink) s->sink->Stop(s->sink);
+        s->sink_started = FALSE;
+        s->started = FALSE;
         s->app_submitted = 0;
         s->app_clock_start.QuadPart = 0;
         s->clock_base = 0;

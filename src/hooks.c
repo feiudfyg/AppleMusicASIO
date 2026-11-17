@@ -983,6 +983,8 @@ static HRESULT STDMETHODCALLTYPE Hook_Stop(IAudioClient* This)
     if (s && s->fake) {
         if (s->capture) {
             s->suspended = TRUE;
+            if (s->started && s->sink) s->sink->Stop(s->sink);
+            s->sink_started = FALSE;
             s->started = FALSE;
             s->app_submitted = 0;
             s->app_clock_start.QuadPart = 0;
@@ -1016,6 +1018,8 @@ static HRESULT STDMETHODCALLTYPE Hook_Reset(IAudioClient* This)
     if (s && s->fake) {
         if (s->capture) {
             s->suspended = TRUE;
+            if (s->started && s->sink) s->sink->Stop(s->sink);
+            s->sink_started = FALSE;
             s->started = FALSE;
             s->app_submitted = 0;
             s->app_clock_start.QuadPart = 0;
