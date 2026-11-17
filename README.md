@@ -125,15 +125,12 @@ configured backend. Other settings are read from the INI in
 [Bridge]
 Mode=auto
 LogLevel=1
-StrictBitPerfect=1
 VolumeControl=unity
 FollowSourceRate=0
 
 [ASIO]
 Driver=auto
-Channels=0
 BufferSize=0
-SampleRate=0
 
 [WASAPI]
 BufferMs=20

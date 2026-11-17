@@ -38,7 +38,6 @@ BOOL Asio_Available(const wchar_t* wanted);
 
 HRESULT AsioHost_Probe(double rate, int channels, int buffer_frames, AsioFormatInfo* out);
 HRESULT AsioHost_OpenStream(double rate, int channels, int buffer_frames, AsioFormatInfo* out);
-BOOL AsioHost_Prewarm(double rate, int channels, int buffer_frames);
 void AsioHost_SetConsumer(const AsioConsumer* consumer);
 HRESULT AsioHost_Start(void);
 void AsioHost_Stop(void);

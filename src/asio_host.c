@@ -42,6 +42,16 @@ static void ClearConsumer(void)
     ReleaseSRWLockExclusive(&g_consumer_lock);
 }
 
+static void ClearConsumerAndScratch(void)
+{
+    AcquireSRWLockExclusive(&g_consumer_lock);
+    ZeroMemory(&g_asio.consumer, sizeof(g_asio.consumer));
+    free(g_asio.scratch);
+    g_asio.scratch = NULL;
+    g_asio.scratch_bytes = 0;
+    ReleaseSRWLockExclusive(&g_consumer_lock);
+}
+
 static CRITICAL_SECTION g_ctl_call_cs;
 static HANDLE g_ctl_cmd_event = NULL;
 static HANDLE g_ctl_done_event = NULL;
@@ -173,7 +183,7 @@ static HRESULT EnsureAsioObject(void)
         return hr;
     }
 
-    if (IASIO_CALL(asio, init, NULL) != ASIOTrue) {
+    if (IASIO_CALL(asio, init, g_ctl_window) != ASIOTrue) {
         LOGE("ASIO: driver init() failed for %ls", di.description);
         IASIO_CALLO(asio, Release);
         return E_FAIL;
@@ -328,9 +338,9 @@ static HRESULT ProbeTask(void* param)
             IASIO_CALL(g_asio.asio, canSampleRate, a->rate) != ASE_OK) {
             return E_FAIL;
         }
-        HRESULT hr = QueryDriverShape(a->channels, a->out);
-        if (SUCCEEDED(hr) && a->out) a->out->rate = a->rate;
-        return hr;
+        HRESULT probe_hr = QueryDriverShape(a->channels, a->out);
+        if (SUCCEEDED(probe_hr) && a->out) a->out->rate = a->rate;
+        return probe_hr;
     }
 
     if (!SetExactSampleRate(a->rate)) return E_FAIL;
@@ -379,10 +389,7 @@ static HRESULT OpenStreamTask(void* param)
         IASIO_CALLO(g_asio.asio, disposeBuffers);
         g_asio.have_buffers = 0;
     }
-    free(g_asio.scratch);
-    g_asio.scratch = NULL;
-    g_asio.scratch_bytes = 0;
-    ClearConsumer();
+    ClearConsumerAndScratch();
 
     if (!SetExactSampleRate(a->rate)) return E_FAIL;
 
@@ -462,41 +469,11 @@ static HRESULT StartTask(void* param)
     return S_OK;
 }
 
-static HRESULT GetRateTask(void* param)
-{
-    double* out = (double*)param;
-    if (!out) return E_POINTER;
-    *out = 0.0;
-    HRESULT hr = EnsureAsioObject();
-    if (FAILED(hr)) return hr;
-    ASIOSampleRate rate = 0;
-    if (IASIO_CALL(g_asio.asio, getSampleRate, &rate) == ASE_OK) {
-        *out = rate;
-    }
-    return *out > 0.0 ? S_OK : E_FAIL;
-}
-
-static HRESULT PrewarmTask(void* param)
-{
-    AMB_UNUSED(param);
-    if (!g_asio.asio || !g_asio.have_buffers) return E_FAIL;
-    if (g_asio.running) return S_OK;
-    g_asio.rate_changed = 0;
-    InterlockedExchange(&g_asio.running, 1);
-    ASIOError e = IASIO_CALLO(g_asio.asio, start);
-    if (e != ASE_OK) {
-        InterlockedExchange(&g_asio.running, 0);
-        LOGE("ASIO: prewarm start failed (%ld)", (long)e);
-        return E_FAIL;
-    }
-    LOGI("ASIO: prewarmed and idle at %.0f Hz", g_asio.rate);
-    return S_OK;
-}
-
 static void ZeroAsioOutputs(void)
 {
     if (!g_asio.have_buffers) return;
     size_t bytes = (size_t)g_asio.buffer_frames * AsioBytesPerSample(g_asio.sample_type);
+    AcquireSRWLockExclusive(&g_consumer_lock);
     for (long c = 0; c < g_asio.channels; ++c) {
         for (int b = 0; b < 2; ++b) {
             if (g_asio.bufs[c].buffers[b]) {
@@ -504,6 +481,7 @@ static void ZeroAsioOutputs(void)
             }
         }
     }
+    ReleaseSRWLockExclusive(&g_consumer_lock);
 }
 
 static HRESULT SilenceTask(void* param)
@@ -546,14 +524,17 @@ static HRESULT SetConsumerTask(void* param)
 
     size_t need = (size_t)g_asio.buffer_frames * c->frame_bytes;
     if (need == 0) return E_INVALIDARG;
+
+    AcquireSRWLockExclusive(&g_consumer_lock);
     if (!g_asio.scratch || g_asio.scratch_bytes < need) {
         uint8_t* p = (uint8_t*)realloc(g_asio.scratch, need);
-        if (!p) return E_OUTOFMEMORY;
+        if (!p) {
+            ReleaseSRWLockExclusive(&g_consumer_lock);
+            return E_OUTOFMEMORY;
+        }
         g_asio.scratch = p;
         g_asio.scratch_bytes = need;
     }
-
-    AcquireSRWLockExclusive(&g_consumer_lock);
     g_asio.consumer = *c;
     ReleaseSRWLockExclusive(&g_consumer_lock);
     return S_OK;
@@ -570,10 +551,7 @@ static HRESULT CloseStreamTask(void* param)
         IASIO_CALLO(g_asio.asio, disposeBuffers);
         g_asio.have_buffers = 0;
     }
-    ClearConsumer();
-    free(g_asio.scratch);
-    g_asio.scratch = NULL;
-    g_asio.scratch_bytes = 0;
+    ClearConsumerAndScratch();
     return S_OK;
 }
 
@@ -597,10 +575,28 @@ static HRESULT CloseIfIdleTask(void* param)
     return CloseAllTask(NULL);
 }
 
+static LRESULT CALLBACK AsioCtlWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    AMB_UNUSED(hwnd);
+    AMB_UNUSED(wp);
+    AMB_UNUSED(lp);
+    return DefWindowProcW(hwnd, msg, 0, 0);
+}
+
 static DWORD WINAPI AsioCtlThread(void* param)
 {
     AMB_UNUSED(param);
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = AsioCtlWndProc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"AppleMusicASIOAsioCtl";
+    RegisterClassExW(&wc);
+    g_ctl_window = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0,
+                                   HWND_MESSAGE, NULL, wc.hInstance, NULL);
 
     g_asio.callbacks.bufferSwitch = Asio_BufferSwitch;
     g_asio.callbacks.sampleRateDidChange = Asio_SampleRateChanged;
@@ -610,13 +606,24 @@ static DWORD WINAPI AsioCtlThread(void* param)
     SetEvent(g_ctl_ready_event);
 
     for (;;) {
-        WaitForSingleObject(g_ctl_cmd_event, INFINITE);
+        DWORD wait = MsgWaitForMultipleObjects(1, &g_ctl_cmd_event, FALSE,
+                                               INFINITE, QS_ALLINPUT);
+        if (wait == WAIT_OBJECT_0 + 1) {
+            MSG msg;
+            while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            continue;
+        }
+        if (wait != WAIT_OBJECT_0) break;
         if (g_ctl_quit) break;
         HRESULT hr = g_ctl_fn ? g_ctl_fn(g_ctl_arg) : E_FAIL;
         g_ctl_result = hr;
         SetEvent(g_ctl_done_event);
     }
 
+    if (g_ctl_window) DestroyWindow(g_ctl_window);
     CoUninitialize();
     return 0;
 }
@@ -684,20 +691,6 @@ HRESULT AsioHost_OpenStream(double rate, int channels, int buffer_frames, AsioFo
     HRESULT hr = CtlCall(OpenStreamTask, &args);
     if (FAILED(hr)) LOGE("ASIO: open stream failed (hr=0x%08lx)", (unsigned long)hr);
     return hr;
-}
-
-BOOL AsioHost_Prewarm(double rate, int channels, int buffer_frames)
-{
-    AsioFormatInfo info;
-    if (rate <= 0.0) {
-        double current = 0.0;
-        if (FAILED(CtlCall(GetRateTask, &current)) || current <= 0.0) return FALSE;
-        rate = current;
-    }
-    HRESULT hr = AsioHost_OpenStream(rate, channels, buffer_frames, &info);
-    if (FAILED(hr)) return FALSE;
-    hr = CtlCall(PrewarmTask, NULL);
-    return SUCCEEDED(hr);
 }
 
 void AsioHost_SetConsumer(const AsioConsumer* consumer)

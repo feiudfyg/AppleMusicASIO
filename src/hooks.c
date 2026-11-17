@@ -294,7 +294,7 @@ BOOL Hooks_SwitchToCapture(void)
     LeaveCriticalSection(&s->lock);
 
     WAVEFORMATEXTENSIBLE wfx;
-    AmbAudioFormat capture_fmt;
+    AmbAudioFormat capture_fmt = {0};
     if (!AppHooks_GetCaptureFormat(&wfx.Format, sizeof(wfx)) ||
         !Format_Parse(&capture_fmt, &wfx.Format)) {
         Stream_Release(s);
@@ -597,7 +597,7 @@ static HRESULT BeginBridge(Stream* s, VtblCtx* c, const WAVEFORMATEX* pFormat)
            endpoint directly at the source rate, and make the virtual
            endpoint use the same rate. */
         WAVEFORMATEXTENSIBLE capture_wfx;
-        AmbAudioFormat capture_fmt;
+        AmbAudioFormat capture_fmt = {0};
         BOOL have_capture = AppHooks_GetCaptureFormat(&capture_wfx.Format,
                                                       sizeof(capture_wfx)) &&
                             Format_Parse(&capture_fmt, &capture_wfx.Format);
@@ -632,7 +632,7 @@ static HRESULT BeginBridge(Stream* s, VtblCtx* c, const WAVEFORMATEX* pFormat)
         }
     } else if (mode == AMB_MODE_ASIO && g_cfg.follow_source_rate) {
         WAVEFORMATEXTENSIBLE capture_wfx;
-        AmbAudioFormat capture_fmt;
+        AmbAudioFormat capture_fmt = {0};
         BOOL have_capture = AppHooks_GetCaptureFormat(&capture_wfx.Format,
                                                       sizeof(capture_wfx)) &&
                             Format_Parse(&capture_fmt, &capture_wfx.Format);
@@ -950,6 +950,9 @@ static HRESULT STDMETHODCALLTYPE Hook_Start(IAudioClient* This)
             /* Anchor the virtual clock on the first render, not on Start:
                Start can precede the first submitted buffer by seconds. */
             s->app_clock_start.QuadPart = 0;
+            s->clock_base = 0;
+            s->clock_base_set = 0;
+            s->suspended = FALSE;
             s->started = TRUE;
             Stream_Signal(s);
             if (s->pace_event) SetEvent(s->pace_event);
@@ -958,6 +961,7 @@ static HRESULT STDMETHODCALLTYPE Hook_Start(IAudioClient* This)
         if (!s->sink) {
             return AUDCLNT_E_NOT_INITIALIZED;
         }
+        s->suspended = FALSE;
         HRESULT hr = s->sink->Start(s->sink);
         if (SUCCEEDED(hr)) {
             s->started = TRUE;
@@ -1077,6 +1081,11 @@ static HRESULT STDMETHODCALLTYPE Hook_GetService(IAudioClient* This, REFIID riid
         }
         if (IsEqualIID(riid, &IID_IAudioClock)) {
             *ppv = Stream_GetClock(s);
+            if (!*ppv) return E_OUTOFMEMORY;
+            return S_OK;
+        }
+        if (IsEqualIID(riid, &IID_IAudioClock2)) {
+            *ppv = Stream_GetClock2(s);
             if (!*ppv) return E_OUTOFMEMORY;
             return S_OK;
         }

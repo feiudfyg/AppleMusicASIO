@@ -8,6 +8,8 @@
 static SRWLOCK g_streams_lock = SRWLOCK_INIT;
 static Stream* g_streams[AMB_MAX_STREAMS];
 
+static LONG64 Stream_GetAppFramesPlayedLocked(Stream* s);
+
 #define AMB_CAPTURE_SILENCE 0
 #define AMB_CAPTURE_THROTTLE 0
 #define AMB_APP_BUFFER_FRAMES 4096
@@ -77,7 +79,7 @@ static HRESULT STDMETHODCALLTYPE Render_GetBuffer(IAudioRenderClient* This,
         BOOL ready = TRUE;
         if (s->capture && s->started && NumFramesRequested <= s->app_period_frames) {
             LONG64 submitted = InterlockedCompareExchange64(&s->app_submitted, 0, 0);
-            LONG64 played = Stream_GetAppFramesPlayed(s);
+            LONG64 played = Stream_GetAppFramesPlayedLocked(s);
             LONG64 pending = submitted - played;
             if (pending < 0) pending = 0;
             ready = (pending + NumFramesRequested) <= s->app_period_frames;
@@ -103,7 +105,7 @@ static HRESULT STDMETHODCALLTYPE Render_GetBuffer(IAudioRenderClient* This,
     return S_OK;
 }
 
-static ULONG g_render_dropped = 0;
+static volatile LONG g_render_dropped = 0;
 
 static HRESULT STDMETHODCALLTYPE Render_ReleaseBuffer(IAudioRenderClient* This,
                                                       UINT32 NumFramesWritten, DWORD dwFlags)
@@ -170,6 +172,12 @@ static IAudioRenderClientVtbl g_render_vtbl = {
 
 struct FakeClock {
     IAudioClockVtbl* lpVtbl;
+    LONG refs;
+    Stream* stream;
+};
+
+struct FakeClock2 {
+    IAudioClock2Vtbl* lpVtbl;
     LONG refs;
     Stream* stream;
 };
@@ -250,6 +258,55 @@ static HRESULT STDMETHODCALLTYPE Clock_GetCharacteristics(IAudioClock* This, DWO
     *pCharacteristics = 0;
     return S_OK;
 }
+
+static HRESULT STDMETHODCALLTYPE Clock2_QueryInterface(IAudioClock2* This, REFIID riid,
+                                                       void** ppv)
+{
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IAudioClock2)) {
+        *ppv = This;
+        This->lpVtbl->AddRef(This);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE Clock2_AddRef(IAudioClock2* This)
+{
+    FakeClock2* self = (FakeClock2*)This;
+    return (ULONG)InterlockedIncrement(&self->refs);
+}
+
+static ULONG STDMETHODCALLTYPE Clock2_Release(IAudioClock2* This)
+{
+    FakeClock2* self = (FakeClock2*)This;
+    LONG refs = InterlockedDecrement(&self->refs);
+    if (refs == 0) {
+        Stream* s = self->stream;
+        free(self);
+        Stream_Release(s);
+    }
+    return (ULONG)refs;
+}
+
+static HRESULT STDMETHODCALLTYPE Clock2_GetDevicePosition(IAudioClock2* This,
+                                                          UINT64* pPosition,
+                                                          UINT64* pQPCPosition)
+{
+    FakeClock2* self = (FakeClock2*)This;
+    if (!pPosition) return E_POINTER;
+    *pPosition = (UINT64)Stream_GetAppFramesPlayed(self->stream);
+    if (pQPCPosition) *pQPCPosition = 0;
+    return S_OK;
+}
+
+static IAudioClock2Vtbl g_clock2_vtbl = {
+    Clock2_QueryInterface,
+    Clock2_AddRef,
+    Clock2_Release,
+    Clock2_GetDevicePosition
+};
 
 static IAudioClockVtbl g_clock_vtbl = {
     Clock_QueryInterface,
@@ -766,7 +823,7 @@ void Stream_Signal(Stream* s)
     if (s && s->app_event) SetEvent(s->app_event);
 }
 
-LONG64 Stream_GetAppFramesPlayed(Stream* s)
+static LONG64 Stream_GetAppFramesPlayedLocked(Stream* s)
 {
     if (!s) return 0;
     LONG64 played = s->sink && s->sink->GetPlayed
@@ -799,6 +856,15 @@ LONG64 Stream_GetAppFramesPlayed(Stream* s)
             if (estimate > played) played = estimate;
         }
     }
+    return played;
+}
+
+LONG64 Stream_GetAppFramesPlayed(Stream* s)
+{
+    if (!s) return 0;
+    EnterCriticalSection(&s->lock);
+    LONG64 played = Stream_GetAppFramesPlayedLocked(s);
+    LeaveCriticalSection(&s->lock);
     return played;
 }
 
@@ -1255,6 +1321,18 @@ IAudioClock* Stream_GetClock(Stream* s)
     fc->stream = s;
     Stream_AddRef(s);
     return (IAudioClock*)fc;
+}
+
+IAudioClock2* Stream_GetClock2(Stream* s)
+{
+    if (!s) return NULL;
+    FakeClock2* fc = (FakeClock2*)calloc(1, sizeof(*fc));
+    if (!fc) return NULL;
+    fc->lpVtbl = &g_clock2_vtbl;
+    fc->refs = 1;
+    fc->stream = s;
+    Stream_AddRef(s);
+    return (IAudioClock2*)fc;
 }
 
 ISimpleAudioVolume* Stream_GetVolume(Stream* s)

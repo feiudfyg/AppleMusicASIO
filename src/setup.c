@@ -1,4 +1,5 @@
 #include "common.h"
+#include "asio_iface.h"
 #include "format.h"
 #include "setup_common.h"
 
@@ -236,6 +237,23 @@ static void EnumerateWasapi(void)
     enumr->lpVtbl->Release(enumr);
 }
 
+static BOOL TestAsioDriver(const wchar_t* clsid_text)
+{
+    if (!clsid_text || !clsid_text[0]) return FALSE;
+    CLSID clsid;
+    if (FAILED(CLSIDFromString(clsid_text, &clsid))) return FALSE;
+    IASIO* asio = NULL;
+    HRESULT hr = CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER, &clsid,
+                                  (void**)&asio);
+    if (FAILED(hr) || !asio) {
+        hr = CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown,
+                              (void**)&asio);
+    }
+    if (FAILED(hr) || !asio) return FALSE;
+    IASIO_CALLO(asio, Release);
+    return TRUE;
+}
+
 static void EnumerateAsio(void)
 {
     HKEY root = NULL;
@@ -263,7 +281,7 @@ static void EnumerateAsio(void)
         RegQueryValueExW(sub, L"CLSID", NULL, &type, (BYTE*)clsid, &bytes);
         RegCloseKey(sub);
 
-        if (clsid[0]) {
+        if (clsid[0] && TestAsioDriver(clsid)) {
             AddChoice(L"ASIO", description[0] ? description : key, key);
         }
     }

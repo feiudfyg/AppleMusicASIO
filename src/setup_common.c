@@ -620,6 +620,8 @@ BOOL Setup_Install(const wchar_t* mode, wchar_t* message, size_t count)
         }
     }
 
+    if (!Verifier_CheckRelease(source, message, count)) return FALSE;
+
     if (!CopyInstallerPackage(source)) {
         SetMessage(message, count, L"Could not copy the setup package to the install folder.");
         return FALSE;

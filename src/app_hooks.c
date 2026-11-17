@@ -217,7 +217,7 @@ static void NoteConverterCall(void* converter, int kind, uint32_t bytes)
     LONG total = InterlockedIncrement(&total_calls);
     if (total > 64) return;
 
-    ConverterInfo info;
+    ConverterInfo info = {0};
     BOOL found = FALSE;
     AcquireSRWLockShared(&g_converter_lock);
     for (int i = 0; i < AMB_MAX_CONVERTERS; ++i) {
@@ -429,7 +429,7 @@ static UnitTap* BindUnitTap(void* unit, PFN_AURenderCallback original, void* ori
 {
     if (!unit || !original) return NULL;
 
-    AmbAudioFormat format;
+    AmbAudioFormat format = {0};
     BOOL have_format = FALSE;
     AcquireSRWLockShared(&g_capture_lock);
     if (g_have_capture_format) {
@@ -573,7 +573,7 @@ static void CaptureOutput(void* converter, const AudioBufferList* list, uint32_t
 {
     if (!converter || !list || packets == 0) return;
 
-    CaptureEntry entry;
+    CaptureEntry entry = {0};
     BOOL found = FALSE;
     AcquireSRWLockShared(&g_capture_lock);
     for (int i = 0; i < g_capture_count; ++i) {
@@ -771,7 +771,7 @@ static void MaybeCreateProcessingTap(void* queue, const AudioStreamBasicDescript
         status = -1;
     }
     if (status == 0) {
-        AmbAudioFormat capture_fmt;
+        AmbAudioFormat capture_fmt = {0};
         Format_Make(&capture_fmt, (uint32_t)(processing.mSampleRate + 0.5),
                     processing.mChannelsPerFrame, AMB_SAMPLE_F32, 32);
         AcquireSRWLockExclusive(&g_capture_lock);
@@ -925,7 +925,7 @@ static OSStatus Hook_AudioQueueEnqueueBufferWithParameters(
     if (queue && buffer) {
         DWORD tid = GetCurrentThreadId();
         if (call <= 12) {
-            AudioStreamBasicDescription fmt;
+            AudioStreamBasicDescription fmt = {0};
             BOOL known = FALSE;
             AcquireSRWLockShared(&g_queue_lock);
             for (int i = 0; i < AMB_MAX_QUEUES; ++i) {
@@ -1101,7 +1101,7 @@ static OSStatus Hook_AudioConverterFillComplexBuffer(void* converter, void* inpu
         InterlockedCompareExchange(&g_tap_active, 0, 0) == 0 &&
         dst.mFormatID == 0x6c70636d && (dst.mFormatFlags & 1u) != 0 &&
         dst.mChannelsPerFrame == 2 && dst.mBitsPerChannel == 32 &&
-        out_rate != 0 && out_rate == g_source_rate) {
+        out_rate != 0 && out_rate == (uint32_t)g_source_rate) {
         void* selected = InterlockedCompareExchangePointer(
             (PVOID volatile*)&g_capture_decoder, converter, NULL);
         if (selected != converter) {

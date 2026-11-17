@@ -186,6 +186,73 @@ cleanup:
     return ok;
 }
 
+BOOL Verifier_CheckRelease(const wchar_t* sourceDir, wchar_t* message, size_t count)
+{
+    wchar_t bridge[MAX_PATH];
+    wchar_t shim[MAX_PATH];
+    if (!sourceDir ||
+        !JoinPath(bridge, MAX_PATH, sourceDir, L"AMAudioBridge.dll") ||
+        !JoinPath(shim, MAX_PATH, sourceDir, L"AMVerifierShim.dll")) {
+        SetMessage(message, count, L"Release path is too long");
+        return FALSE;
+    }
+
+    wchar_t expected[65];
+    if (!HashFile(bridge, expected, 65)) {
+        SetMessage(message, count, L"Could not hash AMAudioBridge.dll");
+        return FALSE;
+    }
+
+    HANDLE file = CreateFileW(shim, GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        SetMessage(message, count, L"Could not open AMVerifierShim.dll");
+        return FALSE;
+    }
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 ||
+        size.QuadPart > (8 * 1024 * 1024)) {
+        CloseHandle(file);
+        SetMessage(message, count, L"AMVerifierShim.dll has an invalid size");
+        return FALSE;
+    }
+    DWORD bytes = (DWORD)size.QuadPart;
+    BYTE* data = (BYTE*)malloc(bytes);
+    if (!data) {
+        CloseHandle(file);
+        SetMessage(message, count, L"Not enough memory to verify the release");
+        return FALSE;
+    }
+    DWORD read = 0;
+    BOOL ok = ReadFile(file, data, bytes, &read, NULL) && read == bytes;
+    CloseHandle(file);
+    if (!ok) {
+        free(data);
+        SetMessage(message, count, L"Could not read AMVerifierShim.dll");
+        return FALSE;
+    }
+
+    BOOL found = FALSE;
+    size_t expected_chars = wcslen(expected);
+    for (DWORD offset = 0; offset + (expected_chars + 1) * sizeof(wchar_t) <= bytes;
+         offset += sizeof(wchar_t)) {
+        if (memcmp(data + offset, expected, expected_chars * sizeof(wchar_t)) == 0 &&
+            data[offset + expected_chars * sizeof(wchar_t)] == 0 &&
+            data[offset + expected_chars * sizeof(wchar_t) + 1] == 0) {
+            found = TRUE;
+            break;
+        }
+    }
+    free(data);
+    if (!found) {
+        SetMessage(message, count,
+                   L"AMVerifierShim.dll does not match AMAudioBridge.dll");
+        return FALSE;
+    }
+    return TRUE;
+}
+
 static BOOL SameFile(const wchar_t* a, const wchar_t* b)
 {
     HANDLE left = CreateFileW(a, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE |
@@ -619,6 +686,7 @@ BOOL Verifier_Install(const wchar_t* sourceDir, wchar_t* message, size_t count)
 
 static BOOL RestoreTarget(const wchar_t* exe, HKEY machine, wchar_t* message, size_t count)
 {
+    (void)machine;
     wchar_t ifeoName[MAX_PATH];
     wchar_t stateName[MAX_PATH];
     if (!IfeoKeyName(exe, ifeoName, MAX_PATH) ||

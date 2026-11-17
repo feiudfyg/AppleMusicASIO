@@ -4,14 +4,10 @@
 AmbConfig g_cfg = {
     AMB_MODE_AUTO,
     1,
-    TRUE,
     FALSE,
     L"auto",
     0,
-    0,
-    0,
     20,
-    10,
     FALSE,
     L""
 };
@@ -117,7 +113,6 @@ void Config_Load(void)
     if (g_registry_mode_valid) g_cfg.mode = g_registry_mode;
 
     g_cfg.log_level = IniGetInt(L"Bridge", L"LogLevel", 1);
-    g_cfg.strict_bitperfect = IniGetBool(L"Bridge", L"StrictBitPerfect", TRUE);
     g_cfg.follow_source_rate = IniGetBool(L"Bridge", L"FollowSourceRate", FALSE);
 
     wchar_t volume[32];
@@ -125,9 +120,7 @@ void Config_Load(void)
     g_cfg.volume_control = _wcsicmp(volume, L"app") == 0;
 
     IniGetString(L"ASIO", L"Driver", L"auto", g_cfg.asio_driver, 128);
-    g_cfg.asio_channels = IniGetInt(L"ASIO", L"Channels", 0);
     g_cfg.asio_buffer_frames = IniGetInt(L"ASIO", L"BufferSize", 0);
-    g_cfg.asio_rate = IniGetInt(L"ASIO", L"SampleRate", 0);
 
     g_cfg.wasapi_buffer_ms = IniGetInt(L"WASAPI", L"BufferMs", 20);
     if (g_cfg.wasapi_buffer_ms < 4) g_cfg.wasapi_buffer_ms = 4;
@@ -155,13 +148,11 @@ void Config_Load(void)
 
     Log_SetLevel(g_cfg.log_level);
     LOGI("config: %ls", g_ini_path[0] ? g_ini_path : L"(defaults)");
-    LOGI("config: mode=%s log=%d strict=%d volume=%s driver=%ls channels=%d buffer=%d rate=%d wasapi_buf=%dms follow_source=%d",
+    LOGI("config: mode=%s log=%d volume=%s driver=%ls buffer=%d wasapi_buf=%dms follow_source=%d",
          Config_ModeName(g_cfg.mode), g_cfg.log_level,
-         g_cfg.strict_bitperfect ? 1 : 0,
          g_cfg.volume_control ? "app" : "unity",
-         g_cfg.asio_driver, g_cfg.asio_channels, g_cfg.asio_buffer_frames,
-         g_cfg.asio_rate, g_cfg.wasapi_buffer_ms,
-         g_cfg.follow_source_rate ? 1 : 0);
+         g_cfg.asio_driver, g_cfg.asio_buffer_frames,
+         g_cfg.wasapi_buffer_ms, g_cfg.follow_source_rate ? 1 : 0);
     LOGI("config: selected device=%ls",
          g_cfg.mode == AMB_MODE_ASIO ? g_cfg.asio_driver : g_cfg.wasapi_device);
 

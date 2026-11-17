@@ -16,7 +16,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
 New-Item -ItemType Directory -Force $objRoot | Out-Null
 
 $common = @(
-    '/nologo', '/std:c11', '/MT', '/W3', '/utf-8', '/guard:cf', '/Gy', '/Gw',
+    '/nologo', '/std:c11', '/MT', '/W4', '/utf-8', '/guard:cf', '/Gy', '/Gw',
     '/I', 'src', '/I', 'third_party\minhook\include', '/D_CRT_SECURE_NO_WARNINGS',
     '/DWIN32_LEAN_AND_MEAN', '/DUNICODE', '/D_UNICODE'
 )
@@ -64,7 +64,7 @@ $dllSources = @(
 )
 Build-Target 'bridge' $dllSources ('/DLL /OUT:' + (Join-Path $out 'AMAudioBridge.dll') +
     ' /EXPORT:DllGetClassObject,PRIVATE /EXPORT:DllCanUnloadNow,PRIVATE' +
-    ' ole32.lib uuid.lib advapi32.lib propsys.lib shell32.lib')
+    ' ole32.lib uuid.lib advapi32.lib propsys.lib shell32.lib user32.lib')
 
 $bridgePath = Join-Path $out 'AMAudioBridge.dll'
 $bridgeHash = (Get-FileHash $bridgePath -Algorithm SHA256).Hash.ToLowerInvariant()

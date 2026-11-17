@@ -26,6 +26,7 @@ typedef struct RealClientFns {
 
 typedef struct FakeRender FakeRender;
 typedef struct FakeClock FakeClock;
+typedef struct FakeClock2 FakeClock2;
 typedef struct FakeVolume FakeVolume;
 typedef struct FakeStreamVolume FakeStreamVolume;
 
@@ -93,6 +94,7 @@ LONG64 Stream_GetAppFramesPlayed(Stream* s);
 
 IAudioRenderClient* Stream_GetRenderClient(Stream* s);
 IAudioClock* Stream_GetClock(Stream* s);
+IAudioClock2* Stream_GetClock2(Stream* s);
 ISimpleAudioVolume* Stream_GetVolume(Stream* s);
 IAudioStreamVolume* Stream_GetStreamVolume(Stream* s);
 IAudioSessionControl2* Stream_GetSessionControl(Stream* s);
