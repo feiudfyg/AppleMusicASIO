@@ -145,6 +145,7 @@ static volatile LONG g_source_rate = 0;
 static volatile LONG g_qlac_rate = 0;
 static volatile LONG g_switch_pending = 0;
 static volatile LONG g_source_codec = 0;
+static volatile LONG g_capture_supported = 0;
 static BOOL g_unit_format_set = FALSE;
 
 static SRWLOCK g_capture_lock = SRWLOCK_INIT;
@@ -296,6 +297,11 @@ uint32_t AppHooks_GetSourceRate(void)
 uint32_t AppHooks_GetSourceCodec(void)
 {
     return (uint32_t)InterlockedCompareExchange(&g_source_codec, 0, 0);
+}
+
+BOOL AppHooks_CaptureSupported(void)
+{
+    return InterlockedCompareExchange(&g_capture_supported, 0, 0) != 0;
 }
 
 BOOL AppHooks_GetCaptureFormat(WAVEFORMATEX* out, DWORD bytes)
@@ -1373,6 +1379,13 @@ static DWORD WINAPI AppHooksThread(void* param)
         }
         MH_STATUS enable = MH_EnableHook(MH_ALL_HOOKS);
         LOGI("coreaudio inline hooks enabled: %s", MH_StatusToString(enable));
+    }
+
+    BOOL capture_supported = g_tap_new && g_converter_new && g_fill_complex &&
+                             g_converter_get_property && g_unit_set_property;
+    InterlockedExchange(&g_capture_supported, capture_supported ? 1 : 0);
+    if (!capture_supported) {
+        LOGE("unsupported Apple Music build: required CoreAudio hook exports are missing; capture disabled");
     }
 
     for (int pass = 0; pass < 300; ++pass) {

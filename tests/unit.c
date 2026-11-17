@@ -1,0 +1,52 @@
+#include "common.h"
+#include "format.h"
+#include "ring.h"
+
+static int failures = 0;
+
+static void Check(int condition, const char* name)
+{
+    if (!condition) {
+        printf("FAIL: %s\n", name);
+        failures++;
+    }
+}
+
+static void TestFormat(void)
+{
+    AmbAudioFormat source;
+    AmbAudioFormat parsed;
+    Format_Make(&source, 96000, 2, AMB_SAMPLE_S32, 24);
+    Check(Format_Parse(&parsed, &source.wfx.Format), "parse extensible pcm");
+    Check(Format_Equal(&source, &parsed), "round-trip format equality");
+    Format_Make(&source, 44100, 2, AMB_SAMPLE_F32, 32);
+    Check(Format_Parse(&parsed, &source.wfx.Format), "parse float");
+    Check(parsed.is_float && parsed.frame_bytes == 8, "float frame layout");
+}
+
+static void TestRing(void)
+{
+    AmbRing ring;
+    Check(Ring_Init(&ring, 64, 8), "ring init");
+    uint8_t input[32 * 8];
+    uint8_t output[32 * 8];
+    memset(input, 0x5A, sizeof(input));
+    Check(Ring_Write(&ring, input, 32) == 32, "ring write");
+    Check(Ring_Fill(&ring) == 32, "ring fill");
+    Check(Ring_Read(&ring, output, 32) == 32, "ring read");
+    Check(memcmp(input, output, sizeof(input)) == 0, "ring data");
+    Check(Ring_Fill(&ring) == 0, "ring empty");
+    Ring_Free(&ring);
+}
+
+int main(void)
+{
+    TestFormat();
+    TestRing();
+    if (failures) {
+        printf("%d unit test(s) failed\n", failures);
+        return 1;
+    }
+    printf("unit tests passed\n");
+    return 0;
+}

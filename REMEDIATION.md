@@ -31,10 +31,10 @@ Rules:
 | T15 | P1 | M4 | Stage/verify installer files and cross-check the shim's embedded bridge hash during release. | `src/setup_common.c`, `src/verifier_install.c`, `release.ps1` | T08 | DONE |
 | T16 | P1 | M5 | Remove or implement no-op configuration (`StrictBitPerfect`, `device_poll_ms`, prewarm-only ASIO options) and document the contract. | `src/config.c`, `src/config.h`, `src/sink_asio.c`, `README.md` | T12 | DONE |
 | T17 | P1 | M6 | Cap/rotate logs, write UTF-8, fail closed on path resolution, and reduce release log level. | `src/log.c`, `src/log.h`, `src/config.c`, `README.md` | T04 | DONE |
-| T18 | P1 | M8 | Add a small Apple build/package compatibility gate and a single explicit unsupported-build warning. | `src/app_hooks.c`, `src/verifier_shim.c`, `src/bridge.c` | - | PENDING |
+| T18 | P1 | M8 | Add a small Apple build/package compatibility gate and a single explicit unsupported-build warning. | `src/app_hooks.c`, `src/verifier_shim.c`, `src/bridge.c` | - | DONE |
 | T19 | P2 | C3 remainder | Split elevated machine setup from per-user settings if the shell-token check is insufficient. | `src/setup.c`, `src/setup_common.c` | T08 | DONE |
 | T20 | P2 | L1 | Remove dead code, legacy injectors/COM forwarders, tracked release binaries and duplicate GUID definitions. | `src/`, `tools/`, `release/`, `.gitignore` | - | PENDING |
-| T21 | P2 | L2 | Add `/W4 /WX` and static analysis, then fix warnings; add a minimal test target for format/ring/config. | `build.ps1`, `src/` | T01-T18 | ACTIVE |
+| T21 | P2 | L2 | Add `/W4 /WX` and static analysis, then fix warnings; add a minimal test target for format/ring/config. | `build.ps1`, `tests/` | T01-T18 | ACTIVE |
 | T22 | P2 | L3 | Make the installer DPI/resize-aware and move device probing off the UI thread. | `src/setup.c` | - | PENDING |
 | T23 | P2 | docs | Reconcile README with actual modes/device precedence, ASIO hold behavior, INI ACL, WASAPI format limits, and package/version constraints. | `README.md` | T09-T18 | DONE |
 
@@ -45,3 +45,4 @@ Rules:
 | 2026-11-17 | T01 | `build.ps1` remediation1 | Consumer lock/handshake, WASAPI feeder handshake, capture transaction/clock/memory, installer traversal, prefs removal, config precedence, WASAPI negotiation, logging and release hash check compile cleanly. |
 | 2026-11-17 | T02-T11, T17 | `build.ps1` remediation1 | Build succeeded: `bin/x64/Release/remediation1`; static runtime/ASCII checks passed. Runtime hardware testing pending. |
 | 2026-11-17 | T01, T12-T16, T19 | `build.ps1` remediation4 | `/W4` first-party compile clean; ASIO message-only window, IAudioClock2, release hash cross-check and package hash validation compile. `release.ps1` hash check passed for a verification build. |
+| 2026-11-17 | T18, T21 | `build.ps1` remediation5 | Added export-set compatibility gate, ASIO message pump/setup probe, and `AMUnitTests.exe`; unit tests passed. |

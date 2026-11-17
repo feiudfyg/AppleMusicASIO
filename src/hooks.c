@@ -277,6 +277,7 @@ static void ClearActiveStream(Stream* s)
 
 BOOL Hooks_SwitchToCapture(void)
 {
+    if (!AppHooks_CaptureSupported()) return FALSE;
     Stream* s = GetActiveStream();
     if (!s) return FALSE;
 
@@ -586,11 +587,12 @@ static HRESULT BeginBridge(Stream* s, VtblCtx* c, const WAVEFORMATEX* pFormat)
 
     AmbMode mode = CurrentMode();
     uint32_t source_codec = AppHooks_GetSourceCodec();
+    BOOL capture_supported = AppHooks_CaptureSupported();
     BOOL qaac_prelude = source_codec == 0x71616163u;
     if (mode == AMB_MODE_ASIO && g_cfg.follow_source_rate && qaac_prelude) {
         LOGI("bridge: qaac prelude; using normal ASIO/resampling until qlac");
     } else if (mode == AMB_MODE_EXCLUSIVE && g_cfg.follow_source_rate &&
-               source_codec == 0x716c6163u) {
+               capture_supported && source_codec == 0x716c6163u) {
         /* qlac is already decoded at its native rate.  Do not first open
            the app's 96 kHz virtual endpoint and then switch to a 44.1 kHz
            capture endpoint: that creates two clocks.  Open the capture
@@ -630,7 +632,7 @@ static HRESULT BeginBridge(Stream* s, VtblCtx* c, const WAVEFORMATEX* pFormat)
                 LOGW("bridge: WASAPI capture setup failed");
             }
         }
-    } else if (mode == AMB_MODE_ASIO && g_cfg.follow_source_rate) {
+    } else if (mode == AMB_MODE_ASIO && g_cfg.follow_source_rate && capture_supported) {
         WAVEFORMATEXTENSIBLE capture_wfx;
         AmbAudioFormat capture_fmt = {0};
         BOOL have_capture = AppHooks_GetCaptureFormat(&capture_wfx.Format,

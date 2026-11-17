@@ -246,8 +246,9 @@ static long ChooseBufferSize(int requested)
     if (hi > 0 && b > hi) b = hi;
     long gran = g_asio.granularity;
     if (gran > 0) {
-        b = lo + ((b - lo) / gran) * gran;
-        if (b < lo) b = lo;
+        b = ((b + gran - 1) / gran) * gran;
+        if (lo > 0 && b < lo) b = lo;
+        if (hi > 0 && b > hi) b = hi;
     } else if (gran == -1) {
         long p = 1;
         while (p * 2 <= b) p *= 2;
