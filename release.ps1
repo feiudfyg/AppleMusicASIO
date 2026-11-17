@@ -20,7 +20,6 @@ $files = @(
     'AMAudioBridgeSetup.exe',
     'AMAudioBridge.dll',
     'AMVerifierShim.dll',
-    'AMPrefsPersist.dll',
     'AMAudioBridge.ini'
 )
 foreach ($name in $files) {
@@ -30,6 +29,13 @@ foreach ($name in $files) {
 }
 Copy-Item (Join-Path $root 'README.md') (Join-Path $release 'README.md')
 Copy-Item (Join-Path $root 'LICENSE') (Join-Path $release 'LICENSE')
+
+$bridgeHash = (Get-FileHash (Join-Path $release 'AMAudioBridge.dll') -Algorithm SHA256).Hash.ToLowerInvariant()
+$shimText = [System.Text.Encoding]::Unicode.GetString(
+    [System.IO.File]::ReadAllBytes((Join-Path $release 'AMVerifierShim.dll')))
+if ($shimText.IndexOf($bridgeHash, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+    throw "AMVerifierShim.dll does not contain the packaged bridge hash"
+}
 
 foreach ($textFile in @('README.md', 'AMAudioBridge.ini', 'LICENSE')) {
     $bytes = [System.IO.File]::ReadAllBytes((Join-Path $release $textFile))

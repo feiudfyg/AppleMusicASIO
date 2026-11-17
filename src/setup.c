@@ -46,6 +46,60 @@ static BOOL IsElevated(void)
     return elevated;
 }
 
+static BOOL TokenUserSid(HANDLE process, PSID* sid, BYTE** storage)
+{
+    *sid = NULL;
+    *storage = NULL;
+    HANDLE token = NULL;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return FALSE;
+    DWORD needed = 0;
+    GetTokenInformation(token, TokenUser, NULL, 0, &needed);
+    if (!needed) {
+        CloseHandle(token);
+        return FALSE;
+    }
+    BYTE* buffer = (BYTE*)malloc(needed);
+    if (!buffer) {
+        CloseHandle(token);
+        return FALSE;
+    }
+    BOOL ok = GetTokenInformation(token, TokenUser, buffer, needed, &needed);
+    CloseHandle(token);
+    if (!ok) {
+        free(buffer);
+        return FALSE;
+    }
+    *sid = ((TOKEN_USER*)buffer)->User.Sid;
+    *storage = buffer;
+    return TRUE;
+}
+
+static BOOL SameUserAsShell(void)
+{
+    HWND shell = GetShellWindow();
+    if (!shell) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(shell, &pid);
+    if (!pid) return TRUE;
+
+    HANDLE shell_process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!shell_process) return TRUE;
+
+    PSID shell_sid = NULL;
+    PSID current_sid = NULL;
+    BYTE* shell_storage = NULL;
+    BYTE* current_storage = NULL;
+    BOOL same = TRUE;
+    if (TokenUserSid(shell_process, &shell_sid, &shell_storage) &&
+        TokenUserSid(GetCurrentProcess(), &current_sid, &current_storage)) {
+        same = EqualSid(shell_sid, current_sid) != FALSE;
+    }
+    free(shell_storage);
+    free(current_storage);
+    CloseHandle(shell_process);
+    return same;
+}
+
 static BOOL RelaunchElevated(void)
 {
     wchar_t exe[MAX_PATH];
@@ -501,6 +555,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, LPWSTR command_line,
             MessageBoxW(NULL, L"Administrator privileges are required.",
                         L"Apple Music ASIO", MB_ICONERROR | MB_OK);
         }
+        return 0;
+    }
+    if (!SameUserAsShell()) {
+        MessageBoxW(NULL, L"Run setup from the Windows account that uses Apple Music.",
+                    L"Apple Music ASIO", MB_ICONERROR | MB_OK);
         return 0;
     }
 

@@ -85,9 +85,6 @@ Build-Target 'coreaudio' @('src\coreaudio_probe.c') ('/DLL /OUT:' + (Join-Path $
 Build-Target 'prefsprobe' @('src\prefs_probe.c') ('/DLL /OUT:' + (Join-Path $out 'AMPrefsProbe.dll') +
     ' ole32.lib uuid.lib') @('/O1')
 
-Build-Target 'prefspersist' @('src\prefs_probe.c') ('/DLL /OUT:' + (Join-Path $out 'AMPrefsPersist.dll') +
-    ' ole32.lib uuid.lib /LTCG') @('/O1', '/GL')
-
 Build-Target 'verifiershim' @('src\verifier_shim.c') ('/DLL /OUT:' + (Join-Path $out 'AMVerifierShim.dll') +
     ' advapi32.lib bcrypt.lib /LTCG') @('/O1', '/GL', '/I', $out)
 

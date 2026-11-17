@@ -32,13 +32,22 @@ typedef struct AsioState {
 } AsioState;
 
 static AsioState g_asio;
+static SRWLOCK g_consumer_lock = SRWLOCK_INIT;
 static uint32_t AsioBytesPerSample(long type);
+
+static void ClearConsumer(void)
+{
+    AcquireSRWLockExclusive(&g_consumer_lock);
+    ZeroMemory(&g_asio.consumer, sizeof(g_asio.consumer));
+    ReleaseSRWLockExclusive(&g_consumer_lock);
+}
 
 static CRITICAL_SECTION g_ctl_call_cs;
 static HANDLE g_ctl_cmd_event = NULL;
 static HANDLE g_ctl_done_event = NULL;
 static HANDLE g_ctl_ready_event = NULL;
 static HANDLE g_ctl_thread = NULL;
+static HWND g_ctl_window = NULL;
 static HRESULT (*g_ctl_fn)(void*) = NULL;
 static void* g_ctl_arg = NULL;
 static HRESULT g_ctl_result = E_FAIL;
@@ -178,7 +187,7 @@ static HRESULT EnsureAsioObject(void)
     g_asio.sample_type = 0;
     g_asio.have_buffers = 0;
     g_asio.running = 0;
-    ZeroMemory(&g_asio.consumer, sizeof(g_asio.consumer));
+    ClearConsumer();
     LOGI("ASIO: opened driver \"%s\" (%ls), version %ld", name, di.description,
          IASIO_CALLO(asio, getDriverVersion));
     return S_OK;
@@ -187,7 +196,14 @@ static HRESULT EnsureAsioObject(void)
 static BOOL SetExactSampleRate(double rate)
 {
     if (rate <= 0) return FALSE;
-    if (g_asio.rate == rate) return TRUE;
+    if (g_asio.rate == rate && !g_asio.rate_changed) {
+        ASIOSampleRate actual = 0;
+        if (IASIO_CALL(g_asio.asio, getSampleRate, &actual) == ASE_OK &&
+            actual > 0 && fabs(actual - rate) < 1.0) {
+            return TRUE;
+        }
+        g_asio.rate_changed = 1;
+    }
 
     ASIOError e = IASIO_CALL(g_asio.asio, canSampleRate, rate);
     if (e != ASE_OK) {
@@ -206,6 +222,7 @@ static BOOL SetExactSampleRate(double rate)
         return FALSE;
     }
     g_asio.rate = rate;
+    g_asio.rate_changed = 0;
     LOGI("ASIO: sample rate set to %.0f Hz", rate);
     return TRUE;
 }
@@ -336,7 +353,7 @@ static HRESULT OpenStreamTask(void* param)
     long want_buffer = a->buffer_frames > 0
         ? ChooseBufferSize(a->buffer_frames)
         : g_asio.buffer_frames;
-    if (g_asio.have_buffers &&
+    if (g_asio.have_buffers && !g_asio.rate_changed &&
         fabs(g_asio.rate - a->rate) < 0.5 &&
         a->channels <= g_asio.channels &&
         (a->buffer_frames <= 0 || want_buffer == g_asio.buffer_frames)) {
@@ -365,7 +382,7 @@ static HRESULT OpenStreamTask(void* param)
     free(g_asio.scratch);
     g_asio.scratch = NULL;
     g_asio.scratch_bytes = 0;
-    ZeroMemory(&g_asio.consumer, sizeof(g_asio.consumer));
+    ClearConsumer();
 
     if (!SetExactSampleRate(a->rate)) return E_FAIL;
 
@@ -427,11 +444,13 @@ static HRESULT StartTask(void* param)
     AMB_UNUSED(param);
     if (!g_asio.asio || !g_asio.have_buffers) return E_FAIL;
     if (g_asio.running) return S_OK;
-    if (!g_asio.consumer.ring || !g_asio.consumer.ring->data) {
+    AcquireSRWLockShared(&g_consumer_lock);
+    BOOL have_consumer = g_asio.consumer.ring && g_asio.consumer.ring->data;
+    ReleaseSRWLockShared(&g_consumer_lock);
+    if (!have_consumer) {
         LOGE("ASIO: start requested before consumer was attached");
         return E_FAIL;
     }
-    g_asio.rate_changed = 0;
     InterlockedExchange(&g_asio.running, 1);
     ASIOError e = IASIO_CALLO(g_asio.asio, start);
     if (e != ASE_OK) {
@@ -497,9 +516,11 @@ static HRESULT SilenceTask(void* param)
 static HRESULT DetachTask(void* param)
 {
     AmbRing* ring = (AmbRing*)param;
+    AcquireSRWLockExclusive(&g_consumer_lock);
     if (g_asio.consumer.ring == ring) {
         ZeroMemory(&g_asio.consumer, sizeof(g_asio.consumer));
     }
+    ReleaseSRWLockExclusive(&g_consumer_lock);
     return S_OK;
 }
 
@@ -521,15 +542,20 @@ static HRESULT StopTask(void* param)
 static HRESULT SetConsumerTask(void* param)
 {
     const AsioConsumer* c = (const AsioConsumer*)param;
-    if (!g_asio.have_buffers) return E_FAIL;
-    g_asio.consumer = *c;
+    if (!g_asio.have_buffers || !c) return E_FAIL;
+
     size_t need = (size_t)g_asio.buffer_frames * c->frame_bytes;
+    if (need == 0) return E_INVALIDARG;
     if (!g_asio.scratch || g_asio.scratch_bytes < need) {
         uint8_t* p = (uint8_t*)realloc(g_asio.scratch, need);
         if (!p) return E_OUTOFMEMORY;
         g_asio.scratch = p;
         g_asio.scratch_bytes = need;
     }
+
+    AcquireSRWLockExclusive(&g_consumer_lock);
+    g_asio.consumer = *c;
+    ReleaseSRWLockExclusive(&g_consumer_lock);
     return S_OK;
 }
 
@@ -544,7 +570,7 @@ static HRESULT CloseStreamTask(void* param)
         IASIO_CALLO(g_asio.asio, disposeBuffers);
         g_asio.have_buffers = 0;
     }
-    ZeroMemory(&g_asio.consumer, sizeof(g_asio.consumer));
+    ClearConsumer();
     free(g_asio.scratch);
     g_asio.scratch = NULL;
     g_asio.scratch_bytes = 0;
@@ -763,6 +789,7 @@ static void Asio_BufferSwitch(long index, ASIOBool direct)
     AMB_UNUSED(direct);
     if (index < 0 || index > 1) return;
 
+    AcquireSRWLockShared(&g_consumer_lock);
     AsioConsumer* c = &g_asio.consumer;
     long frames = g_asio.buffer_frames;
     long channels = g_asio.channels;
@@ -776,14 +803,21 @@ static void Asio_BufferSwitch(long index, ASIOBool direct)
                        (size_t)frames * (size_t)asio_bytes);
             }
         }
+        ReleaseSRWLockShared(&g_consumer_lock);
         return;
     }
 
     uint32_t frame_bytes = c->frame_bytes;
     uint32_t app_channels = c->channels;
-    if (frame_bytes == 0 || app_channels == 0) return;
+    if (frame_bytes == 0 || app_channels == 0) {
+        ReleaseSRWLockShared(&g_consumer_lock);
+        return;
+    }
     uint32_t app_bytes = frame_bytes / app_channels;
-    if (app_bytes == 0) return;
+    if (app_bytes == 0) {
+        ReleaseSRWLockShared(&g_consumer_lock);
+        return;
+    }
 
     uint32_t fill = Ring_Fill(c->ring);
     uint32_t want = (uint32_t)frames;
@@ -882,12 +916,14 @@ static void Asio_BufferSwitch(long index, ASIOBool direct)
     if (c->event && *c->event) {
         SetEvent(*c->event);
     }
+    ReleaseSRWLockShared(&g_consumer_lock);
 }
 
 static void Asio_SampleRateChanged(ASIOSampleRate rate)
 {
+    if (rate > 0.0) g_asio.rate = rate;
     g_asio.rate_changed = 1;
-    LOGW("ASIO: driver changed sample rate to %.0f Hz; stream can no longer be bit-perfect", rate);
+    LOGW("ASIO: driver changed sample rate to %.0f Hz; stream must be rebuilt", rate);
 }
 
 static long Asio_Message(long selector, long value, void* message, double* opt)
@@ -910,6 +946,9 @@ static long Asio_Message(long selector, long value, void* message, double* opt)
     case kAsioSupportsTimeInfo:
         return 0;
     case kAsioResetRequest:
+    case kAsioResyncRequest:
+        g_asio.rate_changed = 1;
+        LOGW("ASIO: driver requested a stream reset/resync");
         return 1;
     default:
         return 0;

@@ -96,8 +96,15 @@ static BOOL PathEqual(const wchar_t* a, const wchar_t* b)
     return !_wcsicmp(left, right);
 }
 
-static BOOL CopyTree(const wchar_t* source, const wchar_t* target)
+static BOOL CopyTreeDepth(const wchar_t* source, const wchar_t* target, int depth)
 {
+    if (depth > 32) return FALSE;
+    DWORD source_attrs = GetFileAttributesW(source);
+    if (source_attrs == INVALID_FILE_ATTRIBUTES ||
+        (source_attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        return FALSE;
+    }
+
     wchar_t pattern[MAX_PATH];
     _snwprintf_s(pattern, MAX_PATH, _TRUNCATE, L"%s\\*", source);
     WIN32_FIND_DATAW fd;
@@ -106,15 +113,22 @@ static BOOL CopyTree(const wchar_t* source, const wchar_t* target)
         return GetLastError() == ERROR_FILE_NOT_FOUND;
     }
 
-    SHCreateDirectoryExW(NULL, target, NULL);
+    if (!CreateDirectoryW(target, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        FindClose(find);
+        return FALSE;
+    }
     BOOL ok = TRUE;
     do {
         if (!_wcsicmp(fd.cFileName, L".") || !_wcsicmp(fd.cFileName, L"..")) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            ok = FALSE;
+            continue;
+        }
         wchar_t src[MAX_PATH], dst[MAX_PATH];
         _snwprintf_s(src, MAX_PATH, _TRUNCATE, L"%s\\%s", source, fd.cFileName);
         _snwprintf_s(dst, MAX_PATH, _TRUNCATE, L"%s\\%s", target, fd.cFileName);
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (!CopyTree(src, dst)) ok = FALSE;
+            if (!CopyTreeDepth(src, dst, depth + 1)) ok = FALSE;
         } else if (!CopyFileExW(src, dst, NULL, NULL, NULL,
                                COPY_FILE_ALLOW_DECRYPTED_DESTINATION) &&
                    GetLastError() != ERROR_FILE_EXISTS) {
@@ -123,6 +137,11 @@ static BOOL CopyTree(const wchar_t* source, const wchar_t* target)
     } while (FindNextFileW(find, &fd));
     FindClose(find);
     return ok;
+}
+
+static BOOL CopyTree(const wchar_t* source, const wchar_t* target)
+{
+    return CopyTreeDepth(source, target, 0);
 }
 
 static BOOL ReplaceFileIfNeeded(const wchar_t* source, const wchar_t* target,
@@ -363,7 +382,10 @@ BOOL Setup_EnsurePreferencesJunction(BOOL repair, wchar_t* message, size_t count
             if (empty) {
                 RemoveDirectoryW(link);
             } else {
-                CopyTree(link, target);
+                if (!CopyTree(link, target)) {
+                    SetMessage(message, count, L"Could not copy preferences; install aborted");
+                    return FALSE;
+                }
                 SYSTEMTIME st;
                 GetLocalTime(&st);
                 wchar_t backup[MAX_PATH];
@@ -526,7 +548,7 @@ static BOOL CopyInstallerPackage(const wchar_t* source_dir)
 
     const wchar_t* files[] = {
         L"AMAudioBridgeSetup.exe", L"AMAudioBridge.dll", L"AMVerifierShim.dll",
-        L"AMPrefsPersist.dll", L"AMAudioBridge.ini", L"README.md", L"LICENSE"
+        L"AMAudioBridge.ini", L"README.md", L"LICENSE"
     };
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
         wchar_t src[MAX_PATH], dst[MAX_PATH];
@@ -587,8 +609,7 @@ BOOL Setup_Install(const wchar_t* mode, wchar_t* message, size_t count)
     else source[0] = 0;
 
     const wchar_t* files[] = {
-        L"AMVerifierShim.dll", L"AMAudioBridge.dll", L"AMPrefsPersist.dll",
-        L"AMAudioBridge.ini"
+        L"AMVerifierShim.dll", L"AMAudioBridge.dll", L"AMAudioBridge.ini"
     };
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
         wchar_t src[MAX_PATH];

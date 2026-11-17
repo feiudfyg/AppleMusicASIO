@@ -42,9 +42,8 @@ The installer:
 - Probes active render endpoints for WASAPI exclusive support and registered
   ASIO drivers for ASIO support. The list contains only supported combinations;
   devices with both backends appear as separate ASIO and WASAPI entries.
-- Copies `AMVerifierShim.dll`, `AMAudioBridge.dll`, `AMPrefsPersist.dll`,
-  `AMAudioBridge.ini` and the setup program itself to
-  `%ProgramFiles%\AppleMusicASIO`.
+- Copies `AMVerifierShim.dll`, `AMAudioBridge.dll`, `AMAudioBridge.ini` and
+  the setup program itself to `%ProgramFiles%\AppleMusicASIO`.
 - Creates `Apple Music ASIO.lnk` on the public desktop, pointing at the copied
   setup program, so the same program handles later settings, repair and
   uninstall.
@@ -96,8 +95,9 @@ claim of zero risk against a compromised administrator account.
 - The UI process is not instrumented by Application Verifier; this avoids the
   startup and stability problems seen when the verifier was attached to the
   V8-based UI.
-- `AMPrefsPersist.dll` is loaded by the bridge and fixes settings persistence
-  when Apple's MSIX LocalCache is redirected to another volume.
+- The installer creates a junction for Apple's settings when the MSIX
+  LocalCache is redirected to another volume. No diagnostic file hooks are
+  loaded into the agent.
 
 The bridge never resamples. By default it uses the endpoint mix rate; ASIO opens
 the driver at that rate and channel count. WASAPI exclusive negotiates a format
@@ -116,14 +116,15 @@ HKCU\Software\AppleMusicASIO\Device
 
 `Mode` is `wasapi` or `asio` for a selected output device (and also accepts
 `auto`, `monitor`, `off` for manual troubleshooting). `Device` is
-`wasapi:<endpoint-id>` or `asio:<registered-driver-key>`. These values override
-`Mode` and `[ASIO] Driver` in `AMAudioBridge.ini`. Other settings are read from
-the INI in `%ProgramFiles%\AppleMusicASIO`:
+`wasapi:<endpoint-id>` or `asio:<registered-driver-key>`. `monitor` and `off`
+always win and ignore `Device`; otherwise `Device` selects the endpoint for the
+configured backend. Other settings are read from the INI in
+`%ProgramFiles%\AppleMusicASIO`:
 
 ```ini
 [Bridge]
 Mode=auto
-LogLevel=2
+LogLevel=1
 StrictBitPerfect=1
 VolumeControl=unity
 FollowSourceRate=0
@@ -155,6 +156,11 @@ Program Files directory is not writable.
   into the shim.
 - WASAPI exclusive holds the device until the app releases the stream. A paused
   track can prevent another application from opening the device exclusively.
+- ASIO buffers and the driver are released when the bridge stream closes; the
+  driver is no longer kept prewarmed for the whole session.
+- The selected WASAPI endpoint must accept the app stream's rate and channel
+  count in exclusive mode. The bridge does not resample or silently switch to
+  another endpoint.
 - The MiniFuse WDM endpoint accepts 32-bit PCM with 24 valid bits, not float32.
   This path is transparent packing, not byte-for-byte bit-perfect output.
 - Apple Music updates can change internal modules and break the hooks. Test
@@ -171,9 +177,8 @@ powershell -ExecutionPolicy Bypass -File .\release.ps1 -BuildDir bin\x64\Release
 ```
 
 The release contains `AMAudioBridgeSetup.exe`, `AMAudioBridge.dll`,
-`AMVerifierShim.dll`, `AMPrefsPersist.dll`, `AMAudioBridge.ini`, `README.md`
-and `LICENSE`. The build directory also contains diagnostic tools that are not
-packaged.
+`AMVerifierShim.dll`, `AMAudioBridge.ini`, `README.md` and `LICENSE`. The build
+directory also contains diagnostic tools that are not packaged.
 
 Binaries are x64, use the static C runtime (`/MT`), and depend only on standard
 Windows system DLLs. Source and release text are ASCII-only.

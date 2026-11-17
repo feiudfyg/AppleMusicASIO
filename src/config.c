@@ -3,7 +3,7 @@
 
 AmbConfig g_cfg = {
     AMB_MODE_AUTO,
-    2,
+    1,
     TRUE,
     FALSE,
     L"auto",
@@ -23,6 +23,8 @@ static BOOL g_ini_has_time = FALSE;
 static AmbMode g_ini_mode = AMB_MODE_AUTO;
 static AmbMode g_registry_mode = AMB_MODE_AUTO;
 static BOOL g_registry_mode_valid = FALSE;
+static wchar_t g_registry_device[512];
+static BOOL g_registry_device_valid = FALSE;
 
 static AmbMode ParseMode(const wchar_t* mode)
 {
@@ -114,7 +116,7 @@ void Config_Load(void)
     g_registry_mode_valid = ReadRegistryMode(&g_registry_mode);
     if (g_registry_mode_valid) g_cfg.mode = g_registry_mode;
 
-    g_cfg.log_level = IniGetInt(L"Bridge", L"LogLevel", 2);
+    g_cfg.log_level = IniGetInt(L"Bridge", L"LogLevel", 1);
     g_cfg.strict_bitperfect = IniGetBool(L"Bridge", L"StrictBitPerfect", TRUE);
     g_cfg.follow_source_rate = IniGetBool(L"Bridge", L"FollowSourceRate", FALSE);
 
@@ -131,16 +133,23 @@ void Config_Load(void)
     if (g_cfg.wasapi_buffer_ms < 4) g_cfg.wasapi_buffer_ms = 4;
 
     g_cfg.wasapi_device[0] = 0;
-    wchar_t device[512];
-    if (ReadRegistryDevice(device, 512)) {
-        if (!_wcsnicmp(device, L"wasapi:", 7)) {
-            g_cfg.mode = AMB_MODE_EXCLUSIVE;
-            wcsncpy_s(g_cfg.wasapi_device, 512, device + 7, _TRUNCATE);
-            wcsncpy_s(g_cfg.asio_driver, 128, L"auto", _TRUNCATE);
-        } else if (!_wcsnicmp(device, L"asio:", 5)) {
-            g_cfg.mode = AMB_MODE_ASIO;
-            wcsncpy_s(g_cfg.asio_driver, 128, device + 5, _TRUNCATE);
-            g_cfg.wasapi_device[0] = 0;
+    g_registry_device_valid = ReadRegistryDevice(g_registry_device, 512);
+    if (g_registry_device_valid &&
+        g_cfg.mode != AMB_MODE_MONITOR && g_cfg.mode != AMB_MODE_OFF) {
+        BOOL wasapi_device = !_wcsnicmp(g_registry_device, L"wasapi:", 7);
+        BOOL asio_device = !_wcsnicmp(g_registry_device, L"asio:", 5);
+        if (g_cfg.mode == AMB_MODE_AUTO ||
+            (g_cfg.mode == AMB_MODE_EXCLUSIVE && wasapi_device) ||
+            (g_cfg.mode == AMB_MODE_ASIO && asio_device)) {
+            if (wasapi_device) {
+                g_cfg.mode = AMB_MODE_EXCLUSIVE;
+                wcsncpy_s(g_cfg.wasapi_device, 512,
+                          g_registry_device + 7, _TRUNCATE);
+            } else if (asio_device) {
+                g_cfg.mode = AMB_MODE_ASIO;
+                wcsncpy_s(g_cfg.asio_driver, 128,
+                          g_registry_device + 5, _TRUNCATE);
+            }
         }
     }
 
@@ -173,16 +182,16 @@ BOOL Config_ReloadIfChanged(void)
 
     AmbMode registry_mode = AMB_MODE_AUTO;
     BOOL has_registry = ReadRegistryMode(&registry_mode);
-    if (has_registry != g_registry_mode_valid ||
-        (has_registry && registry_mode != g_registry_mode)) {
-        g_registry_mode_valid = has_registry;
-        if (has_registry) {
-            g_registry_mode = registry_mode;
-            g_cfg.mode = registry_mode;
-        } else {
-            g_cfg.mode = g_ini_mode;
-        }
-        LOGI("config: registry mode now %s", Config_ModeName(g_cfg.mode));
+    wchar_t registry_device[512] = L"";
+    BOOL has_device = ReadRegistryDevice(registry_device, 512);
+    BOOL mode_changed = has_registry != g_registry_mode_valid ||
+                        (has_registry && registry_mode != g_registry_mode);
+    BOOL device_changed = has_device != g_registry_device_valid ||
+                          (has_device && _wcsicmp(registry_device,
+                                                  g_registry_device) != 0);
+    if (mode_changed || device_changed) {
+        LOGI("config: registry selection changed, reloading");
+        Config_Load();
         return TRUE;
     }
 

@@ -175,8 +175,8 @@ void Hooks_CaptureAudioUnit(void* io_data, uint32_t frames)
             right->bytes < frames * 4u) {
             return;
         }
-        static float scratch[32768 * 2];
-        if (frames > 32768) return;
+        static __declspec(thread) float scratch[8192 * 2];
+        if (frames > 8192) return;
         const float* l = (const float*)left->data;
         const float* r = (const float*)right->data;
         for (uint32_t i = 0; i < frames; ++i) {
@@ -281,10 +281,16 @@ BOOL Hooks_SwitchToCapture(void)
     if (!s) return FALSE;
 
     AmbAudioFormat app_fmt;
+    int previous_mode;
+    RealClientFns previous_fns;
+    BOOL had_fns;
     EnterCriticalSection(&s->lock);
     BOOL already = s->capture;
     BOOL suspended = s->suspended;
     app_fmt = s->app_fmt;
+    previous_mode = s->mode;
+    previous_fns = s->real_fns;
+    had_fns = s->has_real_fns;
     LeaveCriticalSection(&s->lock);
 
     WAVEFORMATEXTENSIBLE wfx;
@@ -295,13 +301,23 @@ BOOL Hooks_SwitchToCapture(void)
         return FALSE;
     }
 
+    if (!capture_fmt.is_float || capture_fmt.bits != 32 ||
+        capture_fmt.channels != 2) {
+        LOGW("capture: unsupported capture format; capture path disabled");
+        Stream_Release(s);
+        return FALSE;
+    }
     uint32_t capture_rate = AppHooks_GetSourceRate();
     if (!capture_rate) capture_rate = (uint32_t)(capture_fmt.rate + 0.5);
     if (!capture_rate) {
         Stream_Release(s);
         return FALSE;
     }
-    Format_Make(&capture_fmt, capture_rate, 2, AMB_SAMPLE_F32, 32);
+    if (capture_fmt.rate != capture_rate) {
+        LOGI("capture: using source rate %lu Hz instead of %lu Hz",
+             (unsigned long)capture_rate, (unsigned long)capture_fmt.rate);
+        capture_fmt.rate = capture_rate;
+    }
 
     if (already && !suspended) {
         SetCaptureStream(s);
@@ -323,10 +339,21 @@ BOOL Hooks_SwitchToCapture(void)
     BOOL ok = FALSE;
     if (Stream_BeginCapture(s, &app_fmt, &capture_fmt)) {
         SetCaptureStream(s);
-        if (!Stream_EnsureCaptureSink(s)) {
-            LOGW("bridge: qlac capture ASIO pre-open failed");
-        } else {
+        if (Stream_EnsureCaptureSink(s)) {
             ok = s->sink != NULL;
+        } else {
+            LOGW("bridge: qlac capture pre-open failed; restoring normal stream");
+            ClearCaptureStream(s);
+        }
+    }
+
+    if (!ok) {
+        Stream_EndFake(s);
+        if (Stream_BeginFake(s, &app_fmt, previous_mode,
+                             had_fns ? &previous_fns : NULL)) {
+            LOGI("bridge: restored normal stream after capture failure");
+        } else {
+            LOGE("bridge: could not restore the normal stream");
         }
     }
     Stream_Release(s);
@@ -575,9 +602,14 @@ static HRESULT BeginBridge(Stream* s, VtblCtx* c, const WAVEFORMATEX* pFormat)
                                                       sizeof(capture_wfx)) &&
                             Format_Parse(&capture_fmt, &capture_wfx.Format);
         uint32_t source_rate = AppHooks_GetSourceRate();
-        if (have_capture && source_rate) {
+        if (have_capture && source_rate && capture_fmt.is_float &&
+            capture_fmt.bits == 32 && capture_fmt.channels == 2) {
             AmbAudioFormat app_capture = fmt;
-            Format_Make(&capture_fmt, source_rate, 2, AMB_SAMPLE_F32, 32);
+            if (capture_fmt.rate != source_rate) {
+                LOGI("bridge: using source rate %lu Hz for capture instead of %lu Hz",
+                     (unsigned long)source_rate, (unsigned long)capture_fmt.rate);
+                capture_fmt.rate = source_rate;
+            }
             EnterCriticalSection(&s->lock);
             s->mode = mode;
             s->real_fns = fns;
@@ -585,15 +617,18 @@ static HRESULT BeginBridge(Stream* s, VtblCtx* c, const WAVEFORMATEX* pFormat)
             LeaveCriticalSection(&s->lock);
             if (Stream_BeginCapture(s, &app_capture, &capture_fmt)) {
                 SetCaptureStream(s);
-                if (!Stream_EnsureCaptureSink(s)) {
-                    LOGW("bridge: WASAPI capture pre-open failed");
+                if (Stream_EnsureCaptureSink(s)) {
+                    SetActiveStream(s);
+                    LOGI("bridge: WASAPI capture stream active at %.0f Hz (one clock)",
+                         (double)source_rate);
+                    return S_OK;
                 }
-                SetActiveStream(s);
-                LOGI("bridge: WASAPI capture stream active at %.0f Hz (one clock)",
-                     (double)source_rate);
-                return S_OK;
+                LOGW("bridge: WASAPI capture pre-open failed; restoring normal path");
+                ClearCaptureStream(s);
+                Stream_EndFake(s);
+            } else {
+                LOGW("bridge: WASAPI capture setup failed");
             }
-            LOGW("bridge: WASAPI capture setup failed");
         }
     } else if (mode == AMB_MODE_ASIO && g_cfg.follow_source_rate) {
         WAVEFORMATEXTENSIBLE capture_wfx;
@@ -616,13 +651,15 @@ static HRESULT BeginBridge(Stream* s, VtblCtx* c, const WAVEFORMATEX* pFormat)
                 /* Publish the capture stream before waiting for prefill.
                    The tap callbacks are the only producer for this ring. */
                 SetCaptureStream(s);
-                if (!Stream_EnsureCaptureSink(s)) {
-                    LOGW("bridge: capture ASIO pre-open failed");
+                if (Stream_EnsureCaptureSink(s)) {
+                    SetActiveStream(s);
+                    LOGI("bridge: ASIO AudioUnit capture stream active (%s)",
+                         s->bitperfect ? "bit-perfect" : "transparent format conversion");
+                    return S_OK;
                 }
-                SetActiveStream(s);
-                LOGI("bridge: ASIO AudioUnit capture stream active (%s)",
-                     s->bitperfect ? "bit-perfect" : "transparent format conversion");
-                return S_OK;
+                LOGW("bridge: capture ASIO pre-open failed; restoring normal path");
+                ClearCaptureStream(s);
+                Stream_EndFake(s);
             }
         }
         LOGW("bridge: capture sink setup failed; using normal ASIO path");
@@ -738,6 +775,10 @@ static HRESULT STDMETHODCALLTYPE Hook_IsFormatSupported(IAudioClient* This,
         return orig(This, share, format, closest);
     }
 
+    if (share != AUDCLNT_SHAREMODE_SHARED) {
+        return orig(This, share, format, closest);
+    }
+
     Stream* s = Stream_Get(This, FALSE);
     if (s && s->fake && format) {
         AmbAudioFormat f;
@@ -745,12 +786,8 @@ static HRESULT STDMETHODCALLTYPE Hook_IsFormatSupported(IAudioClient* This,
             if (closest) *closest = NULL;
             return S_OK;
         }
-        if (share == AUDCLNT_SHAREMODE_SHARED) {
-            if (closest) *closest = Format_AllocCo(&s->app_fmt);
-            return S_FALSE;
-        }
-        if (closest) *closest = NULL;
-        return AUDCLNT_E_UNSUPPORTED_FORMAT;
+        if (closest) *closest = Format_AllocCo(&s->app_fmt);
+        return S_FALSE;
     }
 
     if (s && s->have_plan && format) {
@@ -783,7 +820,9 @@ static HRESULT STDMETHODCALLTYPE Hook_Initialize(IAudioClient* This, AUDCLNT_SHA
 
     RefreshMode();
     AmbMode mode = CurrentMode();
-    if (mode == AMB_MODE_MONITOR || mode == AMB_MODE_OFF || !parsed) {
+    if (mode == AMB_MODE_MONITOR || mode == AMB_MODE_OFF || !parsed ||
+        share == AUDCLNT_SHAREMODE_EXCLUSIVE ||
+        (flags & AUDCLNT_STREAMFLAGS_LOOPBACK)) {
         return orig(This, share, flags, buffer_duration, periodicity, format, session);
     }
     if (g_cfg.follow_source_rate && !ClientIsDefault(This)) {
@@ -865,7 +904,7 @@ static HRESULT STDMETHODCALLTYPE Hook_GetCurrentPadding(IAudioClient* This, UINT
         *padding = (UINT32)pending;
         static volatile LONG calls = 0;
         LONG call = InterlockedIncrement(&calls);
-        if (call <= 12 || (call % 500) == 0) {
+        if (call <= 12) {
             LOGI("padding: call=%ld stream=%p submitted=%lld played=%lld pending=%lu period=%lu started=%d sink=%d",
                  (long)call, (void*)s, (long long)submitted, (long long)played,
                  (unsigned long)*padding, (unsigned long)s->app_period_frames,
@@ -937,16 +976,26 @@ static HRESULT STDMETHODCALLTYPE Hook_Stop(IAudioClient* This)
     Stream* s = Stream_Get(This, FALSE);
     if (s && s->fake) {
         if (s->capture) {
+            s->suspended = TRUE;
             s->started = FALSE;
             s->app_submitted = 0;
             s->app_clock_start.QuadPart = 0;
+            s->clock_base = 0;
+            s->clock_base_set = 0;
+            Ring_Clear(&s->ring);
             Stream_Signal(s);
             if (s->pace_event) SetEvent(s->pace_event);
             return S_OK;
         }
+        s->suspended = TRUE;
         if (s->started && s->sink) s->sink->Stop(s->sink);
         s->started = FALSE;
         s->sink_started = FALSE;
+        Ring_Clear(&s->ring);
+        s->app_submitted = 0;
+        s->frames_played = 0;
+        s->clock_base = 0;
+        s->clock_base_set = 0;
         Stream_Signal(s);
         return S_OK;
     }
@@ -960,18 +1009,27 @@ static HRESULT STDMETHODCALLTYPE Hook_Reset(IAudioClient* This)
     Stream* s = Stream_Get(This, FALSE);
     if (s && s->fake) {
         if (s->capture) {
+            s->suspended = TRUE;
             s->started = FALSE;
             s->app_submitted = 0;
             s->app_clock_start.QuadPart = 0;
+            s->clock_base = 0;
+            s->clock_base_set = 0;
+            Ring_Clear(&s->ring);
+            s->frames_played = 0;
             Stream_Signal(s);
             if (s->pace_event) SetEvent(s->pace_event);
             return S_OK;
         }
+        s->suspended = TRUE;
         if (s->started && s->sink) s->sink->Stop(s->sink);
         s->started = FALSE;
         s->sink_started = FALSE;
         Ring_Clear(&s->ring);
+        s->app_submitted = 0;
         s->frames_played = 0;
+        s->clock_base = 0;
+        s->clock_base_set = 0;
         Stream_Signal(s);
         return S_OK;
     }

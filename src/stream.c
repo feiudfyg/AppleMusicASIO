@@ -68,7 +68,8 @@ static HRESULT STDMETHODCALLTYPE Render_GetBuffer(IAudioRenderClient* This,
             LeaveCriticalSection(&s->lock);
             return AUDCLNT_E_NOT_INITIALIZED;
         }
-        if (NumFramesRequested > s->ring.cap_frames) {
+        if (NumFramesRequested > s->ring.cap_frames ||
+            (s->staging_frames && NumFramesRequested > s->staging_frames)) {
             LeaveCriticalSection(&s->lock);
             return E_INVALIDARG;
         }
@@ -128,6 +129,12 @@ static HRESULT STDMETHODCALLTYPE Render_ReleaseBuffer(IAudioRenderClient* This,
         if (n && s->app_clock_start.QuadPart == 0) {
             QueryPerformanceCounter(&s->app_clock_start);
             s->started = TRUE;
+        }
+        if (n && s->sink && s->sink->GetPlayed &&
+            InterlockedCompareExchange(&s->clock_base_set, 0, 0) == 0) {
+            LONG64 base = s->sink->GetPlayed(s->sink);
+            InterlockedExchange64(&s->clock_base, base);
+            InterlockedExchange(&s->clock_base_set, 1);
         }
         InterlockedExchangeAdd64(&s->app_submitted, (LONG64)n);
         self->requested = 0;
@@ -224,7 +231,7 @@ static HRESULT STDMETHODCALLTYPE Clock_GetPosition(IAudioClock* This, UINT64* pP
     if (pQPCPosition) *pQPCPosition = 0;
     static volatile LONG calls = 0;
     LONG call = InterlockedIncrement(&calls);
-    if (call <= 8 || (call % 200) == 0) {
+    if (call <= 8) {
         LOGI("clock position: call=%ld stream=%p capture=%d position=%llu submitted=%lld app=%.0f capture_rate=%.0f",
              (long)call, (void*)self->stream,
              self->stream ? self->stream->capture : -1,
@@ -719,6 +726,9 @@ static void Stream_CloseSinkLocked(Stream* s)
     s->app_period_frames = 0;
     s->app_submitted = 0;
     s->app_clock_start.QuadPart = 0;
+    s->clock_base = 0;
+    s->clock_base_set = 0;
+    s->staging_frames = 0;
 }
 
 void Stream_EndFake(Stream* s)
@@ -763,6 +773,12 @@ LONG64 Stream_GetAppFramesPlayed(Stream* s)
                         ? s->sink->GetPlayed(s->sink)
                         : InterlockedCompareExchange64(&s->frames_played, 0, 0);
     if (!s->capture) return played;
+
+    if (InterlockedCompareExchange(&s->clock_base_set, 0, 0)) {
+        LONG64 base = InterlockedCompareExchange64(&s->clock_base, 0, 0);
+        played -= base;
+        if (played < 0) played = 0;
+    }
 
     double app_rate = s->app_fmt.rate;
     double capture_rate = s->capture_fmt.rate;
@@ -815,6 +831,8 @@ BOOL Stream_BeginFake(Stream* s, const AmbAudioFormat* fmt, int mode,
     s->frames_played = 0;
     s->app_submitted = 0;
     s->app_clock_start.QuadPart = 0;
+    s->clock_base = 0;
+    s->clock_base_set = 0;
     s->gain = 1.0f;
     s->mute = FALSE;
 
@@ -848,6 +866,7 @@ BOOL Stream_BeginFake(Stream* s, const AmbAudioFormat* fmt, int mode,
         LeaveCriticalSection(&s->lock);
         return FALSE;
     }
+    s->staging_frames = s->ring.cap_frames;
 
     sink->SetRing(sink, &s->ring);
     s->sink = sink;
@@ -889,25 +908,30 @@ BOOL Stream_BeginCapture(Stream* s, const AmbAudioFormat* app_fmt,
     s->capture_frames = 0;
     s->app_submitted = 0;
     s->app_clock_start.QuadPart = 0;
+    s->clock_base = 0;
+    s->clock_base_set = 0;
     s->sink_starting = 0;
     s->gain = 1.0f;
     s->mute = FALSE;
 
     uint32_t period = AMB_APP_BUFFER_FRAMES;
-    uint32_t cap = 1u << 23;
+    uint32_t cap = capture_fmt->rate ? (uint32_t)capture_fmt->rate : 65536u;
+    if (cap < 4096u) cap = 4096u;
+    if (cap > (1u << 20)) cap = 1u << 20;
     if (!Ring_Init(&s->ring, cap, capture_fmt->frame_bytes)) {
         s->capture = FALSE;
         LeaveCriticalSection(&s->lock);
         return FALSE;
     }
 
-    s->staging = (uint8_t*)calloc(s->ring.cap_frames, app_fmt->frame_bytes);
+    s->staging = (uint8_t*)calloc(period, app_fmt->frame_bytes);
     if (!s->staging) {
         Ring_Free(&s->ring);
         s->capture = FALSE;
         LeaveCriticalSection(&s->lock);
         return FALSE;
     }
+    s->staging_frames = period;
 
     s->sink = NULL;
     s->app_period_frames = period;
@@ -943,6 +967,8 @@ BOOL Stream_ResumeCapture(Stream* s, const AmbAudioFormat* app_fmt,
     s->capture_fmt = *capture_fmt;
     s->app_submitted = 0;
     s->app_clock_start.QuadPart = 0;
+    s->clock_base = 0;
+    s->clock_base_set = 0;
     s->frames_played = 0;
     s->capture_frames = 0;
     s->started = FALSE;
@@ -964,6 +990,8 @@ void Stream_SuspendFake(Stream* s)
         s->suspended = TRUE;
         s->app_submitted = 0;
         s->app_clock_start.QuadPart = 0;
+        s->clock_base = 0;
+        s->clock_base_set = 0;
         s->frames_played = 0;
         Ring_Clear(&s->ring);
         LOGI("normal stream suspended: stream=%p sink=%p", (void*)s, (void*)s->sink);
@@ -981,6 +1009,8 @@ void Stream_SuspendCapture(Stream* s)
         s->suspended = TRUE;
         s->app_submitted = 0;
         s->app_clock_start.QuadPart = 0;
+        s->clock_base = 0;
+        s->clock_base_set = 0;
         s->frames_played = 0;
         s->capture_frames = 0;
         Ring_Clear(&s->ring);
@@ -1071,6 +1101,8 @@ static BOOL EnsureCaptureSinkImpl(Stream* s)
     sink->SetRing(sink, &s->ring);
     s->sink = sink;
     s->app_period_frames = AMB_APP_BUFFER_FRAMES;
+    s->clock_base = 0;
+    s->clock_base_set = 0;
     s->bitperfect = sink->bitperfect;
 
     LeaveCriticalSection(&s->lock);
@@ -1150,7 +1182,7 @@ BOOL Stream_WriteCapture(Stream* s, const void* data, uint32_t frames)
 #else
     UINT32 written = Ring_Write(&s->ring, data, frames);
 #endif
-    LONG64 total = InterlockedExchangeAdd64(&s->capture_frames, frames) + frames;
+    LONG64 total = InterlockedExchangeAdd64(&s->capture_frames, written) + written;
     if (s->capture_fmt.kind == AMB_SAMPLE_F32 && s->capture_fmt.frame_bytes == 8) {
         const float* samples = (const float*)data;
         float peak = 0.0f;
@@ -1178,25 +1210,18 @@ BOOL Stream_WriteCapture(Stream* s, const void* data, uint32_t frames)
              (unsigned long)frames, (long long)total,
              (unsigned long)Ring_Fill(&s->ring));
     }
-    AmbSink* start_sink = NULL;
     uint32_t prefill = 1024;
     if (s->sink && !s->sink_started && Ring_Fill(&s->ring) >= prefill) {
         s->sink_started = TRUE;
-        start_sink = s->sink;
         LOGI("capture: starting sink after prefill %lu frames",
              (unsigned long)Ring_Fill(&s->ring));
-    }
-    LeaveCriticalSection(&s->lock);
-
-    if (start_sink) {
-        HRESULT hr = start_sink->Start(start_sink);
+        HRESULT hr = s->sink->Start(s->sink);
         if (FAILED(hr)) {
-            LOGW("capture: ASIO start failed 0x%08lx", (unsigned long)hr);
-            EnterCriticalSection(&s->lock);
-            if (s->sink == start_sink) s->sink_started = FALSE;
-            LeaveCriticalSection(&s->lock);
+            LOGW("capture: sink start failed 0x%08lx", (unsigned long)hr);
+            s->sink_started = FALSE;
         }
     }
+    LeaveCriticalSection(&s->lock);
 
     if (written < frames) {
         static volatile LONG warned = 0;

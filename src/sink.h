@@ -19,5 +19,6 @@ BOOL Sink_WasapiCreate(Stream* stream, const AmbAudioFormat* fmt,
                        const RealClientFns* real_fns, AmbSink** out_sink);
 BOOL Asio_MapNativeFormat(long type, UINT32 rate, UINT32 channels, AmbAudioFormat* out);
 BOOL Wasapi_PickExclusive(IAudioClient* client, const RealClientFns* fns,
-                          const AmbAudioFormat* mix, AmbAudioFormat* out);
+                          const AmbAudioFormat* endpoint_mix,
+                          const AmbAudioFormat* app_fmt, AmbAudioFormat* out);
 void Wasapi_EnableRaw(IAudioClient* client);

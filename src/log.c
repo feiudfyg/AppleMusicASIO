@@ -1,9 +1,12 @@
 #include "log.h"
+#include <locale.h>
+
+#define AMB_LOG_MAX_BYTES (4u * 1024u * 1024u)
 
 static CRITICAL_SECTION g_log_cs;
 static BOOL g_log_cs_ready = FALSE;
 static HANDLE g_log_handle = INVALID_HANDLE_VALUE;
-static int g_log_level = 2;
+static int g_log_level = 1;
 static wchar_t g_log_dir[MAX_PATH] = L".";
 
 static void Log_MakeDir(const wchar_t* dir)
@@ -22,8 +25,24 @@ static void Log_MakeDir(const wchar_t* dir)
     CreateDirectoryW(tmp, NULL);
 }
 
+static void Log_Rotate(const wchar_t* path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &fad)) return;
+    ULARGE_INTEGER size;
+    size.LowPart = fad.nFileSizeLow;
+    size.HighPart = fad.nFileSizeHigh;
+    if (size.QuadPart < AMB_LOG_MAX_BYTES) return;
+
+    wchar_t old[MAX_PATH];
+    _snwprintf_s(old, MAX_PATH, _TRUNCATE, L"%s.1", path);
+    DeleteFileW(old);
+    MoveFileExW(path, old, MOVEFILE_REPLACE_EXISTING);
+}
+
 static void Log_OpenFile(const wchar_t* path)
 {
+    Log_Rotate(path);
     g_log_handle = CreateFileW(path, FILE_APPEND_DATA,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -34,6 +53,15 @@ void Log_Init(HMODULE module)
 {
     InitializeCriticalSection(&g_log_cs);
     g_log_cs_ready = TRUE;
+    setlocale(LC_CTYPE, ".UTF8");
+
+    wchar_t fallback[MAX_PATH] = L"";
+    DWORD fallback_len = GetEnvironmentVariableW(L"LOCALAPPDATA", fallback, MAX_PATH);
+    if (fallback_len > 0 && fallback_len < MAX_PATH) {
+        _snwprintf_s(g_log_dir, MAX_PATH, _TRUNCATE,
+                     L"%s\\AppleMusicASIO", fallback);
+        Log_MakeDir(g_log_dir);
+    }
 
     wchar_t path[MAX_PATH];
     DWORD n = GetModuleFileNameW(module, path, MAX_PATH);
@@ -131,7 +159,7 @@ void Log_Write(int level, const char* file, int line, const char* fmt, ...)
     linebuf[prefix + copy] = '\n';
     linebuf[prefix + copy + 1] = 0;
 
-    if (level <= 2) {
+    if (level <= 0) {
         OutputDebugStringA(linebuf);
     }
 

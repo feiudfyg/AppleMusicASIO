@@ -27,20 +27,6 @@ static BOOL IsBridgeTarget(void)
     return ProcessNameIs(L"AMPLibraryAgent.exe") || ProcessNameIs(L"AMAudioProbe.exe");
 }
 
-static void LoadPersistHelper(void)
-{
-    wchar_t path[MAX_PATH];
-    DWORD n = GetModuleFileNameW(g_module, path, MAX_PATH);
-    if (!n || n >= MAX_PATH) return;
-    wchar_t* slash = wcsrchr(path, L'\\');
-    if (!slash) return;
-    slash[1] = 0;
-    wcscat_s(path, MAX_PATH, L"AMPrefsPersist.dll");
-    if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
-        LoadLibraryW(path);
-    }
-}
-
 static DWORD WINAPI BridgeInitThread(void* param)
 {
     AMB_UNUSED(param);
@@ -66,8 +52,6 @@ static DWORD WINAPI BridgeInitThread(void* param)
         return 0;
     }
 
-    LoadPersistHelper();
-
     if (!Hooks_Install()) {
         LOGE("hook installation failed");
         if (g_init_done) SetEvent(g_init_done);
@@ -81,17 +65,7 @@ static DWORD WINAPI BridgeInitThread(void* param)
         effective = Asio_Available(g_cfg.asio_driver)
             ? AMB_MODE_ASIO : AMB_MODE_EXCLUSIVE;
     }
-    if (effective == AMB_MODE_ASIO) {
-        double prewarm_rate = g_cfg.asio_rate > 0
-            ? (double)g_cfg.asio_rate : 0.0;
-        int prewarm_channels = g_cfg.asio_channels > 0
-            ? g_cfg.asio_channels : 2;
-        LOGI("ASIO: prewarming%s", prewarm_rate > 0.0 ? "" : " at driver rate");
-        if (!AsioHost_Prewarm(prewarm_rate, prewarm_channels,
-                              g_cfg.asio_buffer_frames)) {
-            LOGW("ASIO: prewarm failed; will retry on first playback");
-        }
-    }
+    LOGI("effective output backend: %s", Config_ModeName(effective));
 
     LOGI("bridge ready (%u.%u.%u)",
          AMB_VERSION_MAJOR, AMB_VERSION_MINOR, AMB_VERSION_PATCH);

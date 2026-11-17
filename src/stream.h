@@ -63,6 +63,9 @@ struct Stream {
 
     volatile LONG64 app_submitted;
     LARGE_INTEGER app_clock_start;
+    volatile LONG64 clock_base;
+    volatile LONG clock_base_set;
+    uint32_t staging_frames;
     volatile LONG64 frames_played;
     volatile float gain;
     volatile BOOL mute;

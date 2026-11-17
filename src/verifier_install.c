@@ -454,7 +454,15 @@ static BOOL EnsureSystemLink(const wchar_t* link, const wchar_t* target,
             return FALSE;
         }
         if (SameFile(link, target)) return TRUE;
-        if (oldLink[0] && !_wcsicmp(oldLink, link)) {
+        BOOL recoverable = oldLink[0] && !_wcsicmp(oldLink, link);
+        if (!recoverable) {
+            wchar_t link_hash[65];
+            wchar_t target_hash[65];
+            recoverable = HashFile(link, link_hash, 65) &&
+                          HashFile(target, target_hash, 65) &&
+                          _wcsicmp(link_hash, target_hash) == 0;
+        }
+        if (recoverable) {
             if (!DeleteFileW(link)) {
                 SetError(message, count, L"Could not replace the old System32 link", GetLastError());
                 return FALSE;
@@ -776,7 +784,9 @@ BOOL Verifier_Uninstall(wchar_t* message, size_t count)
     if (link[0] && GetFileAttributesW(link) != INVALID_FILE_ATTRIBUTES) {
         wchar_t actual[65];
         if (HashFile(link, actual, 65) && _wcsicmp(actual, expectedHash) == 0) {
-            DeleteFileW(link);
+            if (!DeleteFileW(link)) {
+                MoveFileExW(link, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+            }
         }
     }
     if (target[0] && GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES) {

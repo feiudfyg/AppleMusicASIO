@@ -66,7 +66,7 @@ static HRESULT AsioSink_Open(AmbSink* base, Stream* stream, const AmbAudioFormat
     AsioSink* sink = (AsioSink*)base;
     sink->stream = stream;
     sink->fmt = *fmt;
-    sink->persistent = TRUE;
+    sink->persistent = FALSE;
 
     HRESULT hr = AsioHost_OpenStream((double)fmt->rate, (int)fmt->channels,
                                      g_cfg.asio_buffer_frames, &sink->info);

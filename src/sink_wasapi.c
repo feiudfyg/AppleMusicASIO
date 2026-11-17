@@ -6,7 +6,8 @@
 #include <math.h>
 
 BOOL Wasapi_PickExclusive(IAudioClient* client, const RealClientFns* fns,
-                          const AmbAudioFormat* mix, AmbAudioFormat* out);
+                          const AmbAudioFormat* endpoint_mix,
+                          const AmbAudioFormat* app_fmt, AmbAudioFormat* out);
 void Wasapi_EnableRaw(IAudioClient* client);
 
 typedef struct WasapiSink {
@@ -19,6 +20,7 @@ typedef struct WasapiSink {
     UINT64 clock_frequency;
     HANDLE event;
     HANDLE thread;
+    HANDLE done;
     volatile LONG stop;
     volatile LONG dead;
     BOOL own_client;
@@ -51,26 +53,48 @@ static BOOL TryOneExclusive(IAudioClient* client, const RealClientFns* fns,
 }
 
 BOOL Wasapi_PickExclusive(IAudioClient* client, const RealClientFns* fns,
-                          const AmbAudioFormat* mix, AmbAudioFormat* out)
+                          const AmbAudioFormat* endpoint_mix,
+                          const AmbAudioFormat* app_fmt, AmbAudioFormat* out)
 {
-    AmbAudioFormat cands[6];
+    if (!app_fmt || !out) return FALSE;
+
+    AmbAudioFormat cands[16];
     int count = 0;
-    cands[count++] = *mix;
-    Format_Make(&cands[count++], mix->rate, mix->channels, AMB_SAMPLE_F32, 32);
-    if (mix->rate == 44100) {
-        /* The MiniFuse accepts 24-in-32 at 44.1 kHz but its packed
-           24-bit format is the stable one at that rate. */
-        Format_Make(&cands[count++], mix->rate, mix->channels, AMB_SAMPLE_S24, 24);
-        Format_Make(&cands[count++], mix->rate, mix->channels, AMB_SAMPLE_S32, 24);
-    } else {
-        Format_Make(&cands[count++], mix->rate, mix->channels, AMB_SAMPLE_S32, 32);
-        Format_Make(&cands[count++], mix->rate, mix->channels, AMB_SAMPLE_S32, 24);
+    if (endpoint_mix) cands[count++] = *endpoint_mix;
+    cands[count++] = *app_fmt;
+
+    const UINT32 rates[2] = {app_fmt->rate,
+                             endpoint_mix ? endpoint_mix->rate : app_fmt->rate};
+    const UINT32 channels = app_fmt->channels;
+    for (size_t r = 0; r < sizeof(rates) / sizeof(rates[0]); ++r) {
+        if (!rates[r]) continue;
+        BOOL duplicate = FALSE;
+        for (int i = 0; i < count; ++i) {
+            if (cands[i].rate == rates[r] && cands[i].channels == channels &&
+                cands[i].kind == AMB_SAMPLE_F32) {
+                duplicate = TRUE;
+                break;
+            }
+        }
+        if (!duplicate) {
+            Format_Make(&cands[count++], rates[r], channels, AMB_SAMPLE_F32, 32);
+        }
+        Format_Make(&cands[count++], rates[r], channels, AMB_SAMPLE_S32, 32);
+        Format_Make(&cands[count++], rates[r], channels, AMB_SAMPLE_S32, 24);
+        Format_Make(&cands[count++], rates[r], channels, AMB_SAMPLE_S24, 24);
+        Format_Make(&cands[count++], rates[r], channels, AMB_SAMPLE_S16, 16);
+        if (count >= (int)(sizeof(cands) / sizeof(cands[0]))) break;
     }
-    Format_Make(&cands[count++], mix->rate, mix->channels, AMB_SAMPLE_S16, 16);
 
     for (int i = 0; i < count; ++i) {
         AmbAudioFormat chosen;
         if (TryOneExclusive(client, fns, &cands[i], &chosen)) {
+            if (chosen.rate != app_fmt->rate || chosen.channels != app_fmt->channels) {
+                LOGW("WASAPI exclusive: device accepts %lu Hz / %lu ch but app stream is %lu Hz / %lu ch; refusing resampling",
+                     (unsigned long)chosen.rate, (unsigned long)chosen.channels,
+                     (unsigned long)app_fmt->rate, (unsigned long)app_fmt->channels);
+                continue;
+            }
             char a[128], b[128];
             Format_ToString(&cands[i], a, sizeof(a));
             Format_ToString(&chosen, b, sizeof(b));
@@ -233,12 +257,26 @@ static DWORD WINAPI WasapiFeeder(void* param)
         if (sink->stop) break;
 
         UINT32 padding = 0;
-        if (FAILED(sink->fns.GetCurrentPadding(sink->client, &padding))) continue;
+        HRESULT hr = sink->fns.GetCurrentPadding(sink->client, &padding);
+        if (FAILED(hr)) {
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED) {
+                InterlockedExchange(&sink->dead, 1);
+                LOGW("WASAPI: endpoint invalidated");
+                break;
+            }
+            continue;
+        }
         if (padding >= sink->frames) continue;
         UINT32 avail = sink->frames - padding;
         if (!avail) continue;
         BYTE* data = NULL;
-        if (FAILED(sink->render->lpVtbl->GetBuffer(sink->render, avail, &data)) || !data) {
+        hr = sink->render->lpVtbl->GetBuffer(sink->render, avail, &data);
+        if (FAILED(hr) || !data) {
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED) {
+                InterlockedExchange(&sink->dead, 1);
+                LOGW("WASAPI: render endpoint invalidated");
+                break;
+            }
             continue;
         }
         uint32_t got;
@@ -273,6 +311,7 @@ static DWORD WINAPI WasapiFeeder(void* param)
         if (s->app_event) SetEvent(s->app_event);
         if (s->pace_event) SetEvent(s->pace_event);
     }
+    if (sink->done) SetEvent(sink->done);
     return 0;
 }
 
@@ -327,14 +366,8 @@ static void WasapiSink_ClosePrevious(WasapiSink* self)
     ReleaseSRWLockExclusive(&g_wasapi_lock);
 
     if (prev) {
-        LOGI("WASAPI exclusive: closing previous stream before opening a new one");
+        LOGI("WASAPI exclusive: stopping previous stream before opening a new one");
         WasapiSink_Stop(&prev->base);
-        WasapiSink_ReleaseClient(prev);
-        if (prev->conv) {
-            free(prev->conv);
-            prev->conv = NULL;
-            prev->conv_bytes = 0;
-        }
     }
 }
 
@@ -352,6 +385,10 @@ static HRESULT WasapiSink_Open(AmbSink* base, Stream* stream, const AmbAudioForm
     if (SUCCEEDED(chr) && dedicated) {
         sink->client = dedicated;
         sink->own_client = TRUE;
+    } else if (g_cfg.wasapi_device[0]) {
+        LOGE("WASAPI exclusive: selected endpoint activation failed (0x%08lx)",
+             (unsigned long)chr);
+        return FAILED(chr) ? chr : E_FAIL;
     } else {
         LOGW("WASAPI exclusive: dedicated client activation failed (0x%08lx), using app client",
              (unsigned long)chr);
@@ -359,8 +396,20 @@ static HRESULT WasapiSink_Open(AmbSink* base, Stream* stream, const AmbAudioForm
         sink->own_client = FALSE;
     }
 
+    AmbAudioFormat endpoint_mix;
+    BOOL have_endpoint_mix = FALSE;
+    if (sink->own_client) {
+        WAVEFORMATEX* mix = NULL;
+        if (SUCCEEDED(sink->fns.GetMixFormat(sink->client, &mix)) && mix) {
+            have_endpoint_mix = Format_Parse(&endpoint_mix, mix);
+            CoTaskMemFree(mix);
+        }
+    }
+
     AmbAudioFormat chosen;
-    if (!Wasapi_PickExclusive(sink->client, &sink->fns, fmt, &chosen)) {
+    if (!Wasapi_PickExclusive(sink->client, &sink->fns,
+                              have_endpoint_mix ? &endpoint_mix : NULL,
+                              fmt, &chosen)) {
         char text[128];
         Format_ToString(fmt, text, sizeof(text));
         LOGW("WASAPI exclusive: no supported device format for %s", text);
@@ -370,7 +419,9 @@ static HRESULT WasapiSink_Open(AmbSink* base, Stream* stream, const AmbAudioForm
     sink->fmt = chosen;
 
     if (!Format_Equal(&sink->app_fmt, &sink->fmt)) {
-        if (!(sink->app_fmt.is_float && sink->app_fmt.bits == 32) ||
+        if (sink->app_fmt.rate != sink->fmt.rate ||
+            sink->app_fmt.channels != sink->fmt.channels ||
+            !(sink->app_fmt.is_float && sink->app_fmt.bits == 32) ||
             sink->fmt.is_float) {
             char a[128], b[128];
             Format_ToString(&sink->app_fmt, a, sizeof(a));
@@ -383,7 +434,12 @@ static HRESULT WasapiSink_Open(AmbSink* base, Stream* stream, const AmbAudioForm
     }
 
     sink->event = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (!sink->event) {
+    sink->done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!sink->event || !sink->done) {
+        if (sink->event) CloseHandle(sink->event);
+        if (sink->done) CloseHandle(sink->done);
+        sink->event = NULL;
+        sink->done = NULL;
         WasapiSink_ReleaseClient(sink);
         return E_FAIL;
     }
@@ -501,6 +557,7 @@ static HRESULT WasapiSink_Start(AmbSink* base)
     }
 
     InterlockedExchange(&sink->stop, 0);
+    if (sink->done) ResetEvent(sink->done);
     sink->thread = CreateThread(NULL, 0, WasapiFeeder, sink, 0, NULL);
     if (!sink->thread) {
         sink->fns.Stop(sink->client);
@@ -524,10 +581,14 @@ static void WasapiSink_Stop(AmbSink* base)
     InterlockedExchange(&sink->stop, 1);
     if (sink->client) sink->fns.Stop(sink->client);
     if (sink->event) SetEvent(sink->event);
+    if (sink->done) SetEvent(sink->done);
     if (sink->thread) {
-        WaitForSingleObject(sink->thread, 3000);
+        WaitForSingleObject(sink->thread, INFINITE);
         CloseHandle(sink->thread);
         sink->thread = NULL;
+    }
+    if (sink->done) {
+        WaitForSingleObject(sink->done, INFINITE);
     }
     sink->started = FALSE;
     if (sink->underruns > 0) {
@@ -559,6 +620,10 @@ static void WasapiSink_Close(AmbSink* base)
     if (sink->event) {
         CloseHandle(sink->event);
         sink->event = NULL;
+    }
+    if (sink->done) {
+        CloseHandle(sink->done);
+        sink->done = NULL;
     }
     if (sink->conv) {
         free(sink->conv);

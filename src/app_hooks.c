@@ -3,6 +3,7 @@
 #include "app_hooks.h"
 #include "format.h"
 #include "hooks.h"
+#include <math.h>
 #include <tlhelp32.h>
 
 #define AMB_TAP_DIAGNOSTIC 0
@@ -212,30 +213,46 @@ static void TrackConverter(void* converter, const AudioStreamBasicDescription* s
 
 static void NoteConverterCall(void* converter, int kind, uint32_t bytes)
 {
+    static volatile LONG total_calls = 0;
+    LONG total = InterlockedIncrement(&total_calls);
+    if (total > 64) return;
+
     ConverterInfo info;
     BOOL found = FALSE;
-    LONG calls = 0;
-    AcquireSRWLockExclusive(&g_converter_lock);
+    AcquireSRWLockShared(&g_converter_lock);
     for (int i = 0; i < AMB_MAX_CONVERTERS; ++i) {
         if (g_converters[i].used && g_converters[i].converter == converter) {
             info = g_converters[i];
-            if (kind == 0) calls = InterlockedIncrement(&g_converters[i].convert_calls);
-            else if (kind == 1) calls = InterlockedIncrement(&g_converters[i].fill_calls);
-            else calls = InterlockedIncrement(&g_converters[i].complex_calls);
             found = TRUE;
             break;
         }
     }
-    ReleaseSRWLockExclusive(&g_converter_lock);
-    if (found && calls <= 3) {
+    ReleaseSRWLockShared(&g_converter_lock);
+    if (found) {
         const char* names[3] = {"ConvertBuffer", "FillBuffer", "FillComplexBuffer"};
         char s[5], d[5];
         FormatFourCC(info.src.mFormatID, s);
         FormatFourCC(info.dst.mFormatID, d);
-        LOGI("converter call %s: %p call=%ld bytes=%lu '%s' %.0f -> '%s' %.0f",
-             names[kind], converter, (long)calls, (unsigned long)bytes,
+        LOGD("converter call %s: %p call=%ld bytes=%lu '%s' %.0f -> '%s' %.0f",
+             names[kind], converter, (long)total, (unsigned long)bytes,
              s, info.src.mSampleRate, d, info.dst.mSampleRate);
     }
+}
+
+static BOOL LookupConverterDst(void* converter, AudioStreamBasicDescription* dst)
+{
+    if (!converter || !dst) return FALSE;
+    BOOL found = FALSE;
+    AcquireSRWLockShared(&g_converter_lock);
+    for (int i = 0; i < AMB_MAX_CONVERTERS; ++i) {
+        if (g_converters[i].used && g_converters[i].converter == converter) {
+            *dst = g_converters[i].dst;
+            found = TRUE;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&g_converter_lock);
+    return found;
 }
 
 static void RemoveConverterInfo(void* converter)
@@ -255,9 +272,12 @@ static void SetSourceRate(double rate, const char* source)
     if (rate < 8000.0 || rate > 768000.0) return;
     uint32_t value = (uint32_t)(rate + 0.5);
     uint32_t old = (uint32_t)InterlockedCompareExchange(&g_source_rate, 0, 0);
-    if (old == 0 || value < old) {
+    if (old == 0) {
         InterlockedExchange(&g_source_rate, (LONG)value);
         LOGI("source rate: %u Hz (from %s)", value, source);
+    } else if (old != value) {
+        LOGD("source rate candidate %u Hz from %s ignored (already %u Hz)",
+             value, source, old);
     }
 }
 
@@ -470,7 +490,7 @@ static void UpdateCaptureUnit(UnitTap* tap, LARGE_INTEGER now)
     LONG64 total = InterlockedCompareExchange64(&tap->frames, 0, 0);
     double rate = (double)total / seconds;
     double error = fabs(rate - (double)source_rate);
-    if (error > (double)source_rate * 0.15) return;
+    if (error > (double)source_rate * 0.01) return;
 
     AcquireSRWLockExclusive(&g_unit_tap_lock);
     if (!g_capture_unit && error < g_capture_rate_error) {
@@ -511,17 +531,6 @@ static OSStatus CapturedRenderCallback(void* ref, uint32_t* flags, const void* t
              (unsigned long)(tap->have_format ? tap->format.rate : 0),
              (unsigned long)(tap->have_format ? tap->format.channels : 0),
              (long long)now.QuadPart);
-    }
-    if ((call % 200) == 0 && tap->first_call.QuadPart != 0) {
-        LARGE_INTEGER freq;
-        QueryPerformanceFrequency(&freq);
-        LONG64 total = InterlockedCompareExchange64(&tap->frames, 0, 0);
-        double seconds = (double)(now.QuadPart - tap->first_call.QuadPart) /
-                         (double)freq.QuadPart;
-        LOGI("AudioUnit rate: unit=%p calls=%ld frames=%lld seconds=%.3f rate=%.0f format=%.0f",
-             tap->unit, (long)call, (long long)total, seconds,
-             seconds > 0.0 ? (double)total / seconds : 0.0,
-             (double)(tap->have_format ? tap->format.rate : 0));
     }
     UpdateCaptureUnit(tap, now);
     if (!g_tap_new && result == 0 && io_data && frames && tap->have_format && tap->format.is_float &&
@@ -614,7 +623,13 @@ static void CapturePcmBuffer(const AudioBufferList* list, uint32_t frames, BOOL 
     if (!list || frames == 0 || !list->buffers[0].data) return;
 
     if (planar) {
-        if (list->number_buffers < 2 || !list->buffers[1].data) return;
+        if (list->number_buffers < 2 || !list->buffers[0].data ||
+            !list->buffers[1].data) return;
+        uint32_t bytes0 = list->buffers[0].data_byte_size;
+        uint32_t bytes1 = list->buffers[1].data_byte_size;
+        if (bytes0 < sizeof(float) || bytes1 < sizeof(float) ||
+            bytes0 != bytes1 || bytes0 % sizeof(float)) return;
+        if (frames > bytes0 / sizeof(float)) frames = bytes0 / sizeof(float);
         if (frames > AMB_CAPTURE_SCRATCH_FRAMES) {
             LOGW("capture: planar block too large (%lu frames)", (unsigned long)frames);
             return;
@@ -720,18 +735,6 @@ static OSStatus AudioQueueTapCallback(void* client, void* tap, uint32_t frames, 
                  (long)queue_status);
         }
     }
-    if (call > 20 && (call % 50) == 0) {
-        double queue_sample = 0.0;
-        uint32_t queue_flags = 0;
-        OSStatus queue_status = g_tap_get_queue_time
-                                    ? g_tap_get_queue_time(tap, &queue_sample, &queue_flags)
-                                    : -1;
-        LOGI("AQ tap progress: total=%ld calls=%ld queue=%p frames=%lu got=%lu result=%ld active=%d tid=%lu queue_sample=%.3f queue_flags=0x%lx queue_status=%ld",
-             (long)total, (long)call, ctx ? ctx->queue : NULL,
-             (unsigned long)frames, (unsigned long)got, (long)result, active ? 1 : 0,
-             (unsigned long)GetCurrentThreadId(), queue_sample,
-             (unsigned long)queue_flags, (long)queue_status);
-    }
 #if !AMB_TAP_DIAGNOSTIC
     if (active && data) {
         Hooks_CaptureAudioUnit(data, got);
@@ -758,6 +761,15 @@ static void MaybeCreateProcessingTap(void* queue, const AudioStreamBasicDescript
     void* tap = NULL;
     OSStatus status = g_tap_new(queue, AudioQueueTapCallback, ctx, 2, &max_frames,
                                 &processing, &tap);
+    if (status == 0 && (processing.mFormatID != 0x6c70636d ||
+                        (processing.mFormatFlags & 1u) == 0 ||
+                        processing.mChannelsPerFrame != 2 ||
+                        processing.mBitsPerChannel != 32 ||
+                        processing.mSampleRate < 8000.0 ||
+                        processing.mSampleRate > 768000.0)) {
+        LOGW("AQ processing tap returned unsupported format; capture disabled");
+        status = -1;
+    }
     if (status == 0) {
         AmbAudioFormat capture_fmt;
         Format_Make(&capture_fmt, (uint32_t)(processing.mSampleRate + 0.5),
@@ -862,9 +874,8 @@ static OSStatus Hook_AudioQueueNewOutput(const AudioStreamBasicDescription* fmt,
     g_capture_unit = NULL;
     InterlockedExchangePointer((PVOID volatile*)&g_capture_decoder, NULL);
     InterlockedExchange(&g_decoder_capture_active, 0);
-    if (fmt && fmt->mFormatID == 0x716c6163u) {
-        InterlockedExchange(&g_tap_active, 1);
-    }
+    InterlockedExchange(&g_qlac_rate, 0);
+    InterlockedExchange(&g_tap_active, 0);
     g_capture_rate_error = 1e9;
     if (fmt) {
         char fourcc[5];
@@ -939,11 +950,6 @@ static OSStatus Hook_AudioQueueEnqueueBufferWithParameters(
                  known ? (unsigned long)fmt.mChannelsPerFrame : 0,
                  known ? (unsigned long)fmt.mBitsPerChannel : 0,
                  known ? (unsigned long)fmt.mFormatFlags : 0);
-        } else {
-            LOGI("AudioQueueEnqueue: call=%ld tid=%lu queue=%p buf=%p bytes=%lu cap=%lu",
-                 (long)call, (unsigned long)tid, queue, (void*)buffer,
-                 (unsigned long)buffer->mAudioDataByteSize,
-                 (unsigned long)buffer->mAudioDataBytesCapacity);
         }
     }
     return g_queue_enqueue
@@ -1039,35 +1045,17 @@ static OSStatus SourceInputCallback(void* converter, uint32_t* packets, void* da
     if (!source || !source->original) return -1;
     OSStatus result = source->original(converter, packets, data, desc, source->original_user);
 
-    static void* seen[32];
-    static volatile LONG counts[32];
-    static volatile LONG slots = 0;
-    int slot = -1;
-    for (int i = 0; i < 32; ++i) {
-        if (seen[i] == source->converter) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot < 0) {
-        LONG next = InterlockedIncrement(&slots) - 1;
-        if (next < 32) {
-            seen[next] = source->converter;
-            slot = (int)next;
-        }
-    }
-    if (slot >= 0) {
-        LONG call = InterlockedIncrement(&counts[slot]);
-        if (call <= 8) {
-            AudioBufferList* list = (AudioBufferList*)data;
-            uint32_t bytes = 0;
-            if (list && list->number_buffers > 0) bytes = list->buffers[0].data_byte_size;
-            LOGI("AudioConverter input: converter=%p call=%ld result=%ld packets=%lu buffers=%lu bytes=%lu",
-                 source->converter, (long)call, (long)result,
-                 packets ? (unsigned long)*packets : 0,
-                 list ? (unsigned long)list->number_buffers : 0,
-                 (unsigned long)bytes);
-        }
+    static volatile LONG input_logs = 0;
+    LONG call = InterlockedIncrement(&input_logs);
+    if (call <= 16) {
+        AudioBufferList* list = (AudioBufferList*)data;
+        uint32_t bytes = 0;
+        if (list && list->number_buffers > 0) bytes = list->buffers[0].data_byte_size;
+        LOGI("AudioConverter input: converter=%p call=%ld result=%ld packets=%lu buffers=%lu bytes=%lu",
+             source->converter, (long)call, (long)result,
+             packets ? (unsigned long)*packets : 0,
+             list ? (unsigned long)list->number_buffers : 0,
+             (unsigned long)bytes);
     }
     return result;
 }
@@ -1092,12 +1080,12 @@ static OSStatus Hook_AudioConverterFillComplexBuffer(void* converter, void* inpu
     }
     static volatile LONG format_logs = 0;
     AudioStreamBasicDescription dst = {0};
-    BOOL have_dst = FALSE;
-    if (g_converter_get_property) {
+    BOOL have_dst = LookupConverterDst(converter, &dst);
+    if (!have_dst && g_converter_get_property && format_logs < 20) {
         uint32_t size = sizeof(dst);
         OSStatus hr = g_converter_get_property(converter, 0x61636f64u, &size, &dst);
         have_dst = hr == 0;
-        if (have_dst && format_logs < 20) {
+        if (have_dst) {
             LONG n = InterlockedIncrement(&format_logs);
             if (n <= 20) {
                 char fourcc[5];
