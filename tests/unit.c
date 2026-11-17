@@ -22,6 +22,11 @@ static void TestFormat(void)
     Format_Make(&source, 44100, 2, AMB_SAMPLE_F32, 32);
     Check(Format_Parse(&parsed, &source.wfx.Format), "parse float");
     Check(parsed.is_float && parsed.frame_bytes == 8, "float frame layout");
+
+    WAVEFORMATEX* co = Format_AllocCo(&source);
+    Check(co && co->wFormatTag == WAVE_FORMAT_EXTENSIBLE && co->cbSize == 22,
+          "alloc extensible format");
+    if (co) CoTaskMemFree(co);
 }
 
 static void TestRing(void)

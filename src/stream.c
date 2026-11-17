@@ -477,7 +477,9 @@ static HRESULT STDMETHODCALLTYPE StreamVolume_SetAllVolumes(IAudioStreamVolume* 
                                                             UINT32 count, const float* volumes)
 {
     FakeStreamVolume* self = (FakeStreamVolume*)This;
-    if (!volumes) return E_INVALIDARG;
+    if (!volumes || !self->stream || count != self->stream->app_fmt.channels) {
+        return E_INVALIDARG;
+    }
     for (UINT32 i = 0; i < count && i < AMB_MAX_CHANNELS; ++i) {
         self->volumes[i] = volumes[i];
     }
@@ -488,7 +490,9 @@ static HRESULT STDMETHODCALLTYPE StreamVolume_GetAllVolumes(IAudioStreamVolume* 
                                                             UINT32 count, float* volumes)
 {
     FakeStreamVolume* self = (FakeStreamVolume*)This;
-    if (!volumes) return E_INVALIDARG;
+    if (!volumes || !self->stream || count != self->stream->app_fmt.channels) {
+        return E_INVALIDARG;
+    }
     for (UINT32 i = 0; i < count && i < AMB_MAX_CHANNELS; ++i) {
         volumes[i] = self->volumes[i];
     }

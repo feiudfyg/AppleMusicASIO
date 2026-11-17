@@ -77,8 +77,9 @@ setup program remains in `%ProgramFiles%\AppleMusicASIO` for repair or reinstall
   System32 entry is a hard link, not a symlink to a user-writable path. The
   directory ACL grants users read/execute only.
 - The installer backs up the original IFEO values, refuses to overwrite another
-  `VerifierDlls` provider, verifies hashes during uninstall, and restores the
-  original values.
+  `VerifierDlls` provider, verifies the shim hash during uninstall, checks the
+  bridge hash against the shim before installation, and restores the original
+  values.
 
 A machine-wide IFEO/verifier entry is a persistent code-loading point. Keeping
 the shim minimal, protected and auditable is part of the design; there is no
@@ -141,8 +142,9 @@ WASAPI exclusive. `unity` leaves software gain alone; Apple applies its own
 volume before handing PCM to the render stream. `monitor` keeps the normal
 Windows audio path for troubleshooting.
 
-Bridge logs are written to `%LOCALAPPDATA%\AppleMusicASIO\bridge.log` when the
-Program Files directory is not writable.
+Bridge logs are written to `AMAudioBridge.log` in the install directory, or to
+`%LOCALAPPDATA%\AppleMusicASIO\bridge.log` when that directory is not writable.
+Logs are capped and rotated at 4 MiB.
 
 ## Limitations
 

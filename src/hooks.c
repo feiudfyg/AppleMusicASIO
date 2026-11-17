@@ -1185,7 +1185,10 @@ static HRESULT STDMETHODCALLTYPE Hook_GetCurrentSharedModeEnginePeriod(IAudioCli
     Stream* s = Stream_Get(This, FALSE);
     LOGD("GetCurrentSharedModeEnginePeriod (fake=%d)", s && s->fake);
     if (s && s->fake) {
-        if (format) *format = Format_AllocCo(&s->app_fmt);
+        if (format) {
+            *format = Format_AllocCo(&s->app_fmt);
+            if (!*format) return E_OUTOFMEMORY;
+        }
         if (frames) *frames = s->app_period_frames;
         return S_OK;
     }

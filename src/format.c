@@ -139,11 +139,24 @@ void Format_Copy(AmbAudioFormat* dst, const AmbAudioFormat* src)
 
 WAVEFORMATEX* Format_AllocCo(const AmbAudioFormat* f)
 {
-    WAVEFORMATEX* p = (WAVEFORMATEX*)CoTaskMemAlloc(sizeof(WAVEFORMATEXTENSIBLE));
+    WAVEFORMATEXTENSIBLE* p = (WAVEFORMATEXTENSIBLE*)CoTaskMemAlloc(
+        sizeof(WAVEFORMATEXTENSIBLE));
     if (!p) return NULL;
-    memcpy(p, &f->wfx, sizeof(WAVEFORMATEXTENSIBLE));
-    p->cbSize = 22;
-    return p;
+
+    if (f->wfx.Format.wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+        f->wfx.Format.cbSize >= 22) {
+        *p = f->wfx;
+        return &p->Format;
+    }
+
+    ZeroMemory(p, sizeof(*p));
+    p->Format = f->wfx.Format;
+    p->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+    p->Format.cbSize = 22;
+    p->Samples.wValidBitsPerSample = (WORD)f->valid_bits;
+    p->dwChannelMask = f->wfx.dwChannelMask;
+    p->SubFormat = f->is_float ? SUBTYPE_FLOAT : SUBTYPE_PCM;
+    return &p->Format;
 }
 
 BOOL Format_Equal(const AmbAudioFormat* a, const AmbAudioFormat* b)
