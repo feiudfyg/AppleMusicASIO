@@ -46,3 +46,5 @@ Rules:
 | 2026-11-17 | T02-T11, T17 | `build.ps1` remediation1 | Build succeeded: `bin/x64/Release/remediation1`; static runtime/ASCII checks passed. Runtime hardware testing pending. |
 | 2026-11-17 | T01, T12-T16, T19 | `build.ps1` remediation4 | `/W4` first-party compile clean; ASIO message-only window, IAudioClock2, release hash cross-check and package hash validation compile. `release.ps1` hash check passed for a verification build. |
 | 2026-11-17 | T18, T21 | `build.ps1` remediation5 | Added export-set compatibility gate, ASIO message pump/setup probe, and `AMUnitTests.exe`; unit tests passed. |
+| 2026-11-17 | T12, T13, T15, T21 | `build.ps1` remediation6-8 | ASIO idle/rate/reset handling, capture validation, release hash cross-check, and `/W4` build verified. |
+| 2026-11-17 | T08, T14, 8.x | `build.ps1` remediation9 | Capture stop/ring ordering, `IAudioClock2`, format/volume contracts, installer state reporting, and unit tests verified at commit `889ad68`. |
