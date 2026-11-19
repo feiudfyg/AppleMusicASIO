@@ -14,7 +14,9 @@
 #define IDC_CLOSE 1006
 #define IDC_REFRESH 1007
 
+#define WM_APP_SCAN_DONE (WM_APP + 1)
 #define MAX_DEVICES 64
+#define MAX_LAYOUT 16
 
 typedef struct OutputChoice {
     wchar_t label[320];
@@ -23,16 +25,126 @@ typedef struct OutputChoice {
     wchar_t backend[32];
 } OutputChoice;
 
+typedef struct ScanResult {
+    int count;
+    OutputChoice choices[MAX_DEVICES];
+} ScanResult;
+
+typedef struct LayoutItem {
+    HWND hwnd;
+    int x;
+    int y;
+    int width;
+    int height;
+    BOOL use_font;
+} LayoutItem;
+
 static HWND g_status;
 static HWND g_location;
 static HWND g_devices;
 static HWND g_install;
 static HWND g_uninstall;
+static HWND g_refresh;
+static HWND g_apply;
+static HWND g_close;
 static HFONT g_font;
 static BOOL g_installed;
 static BOOL g_saved_device_missing;
 static OutputChoice g_choices[MAX_DEVICES];
 static int g_choice_count;
+static ScanResult g_scan_result;
+static volatile LONG g_scan_running;
+static HANDLE g_scan_thread;
+static UINT g_dpi = 96;
+static LayoutItem g_layout[MAX_LAYOUT];
+static int g_layout_count;
+
+static void SetFont(HWND control);
+static void ApplyLayout(void);
+static void RefreshStatus(void);
+
+typedef BOOL (WINAPI* PFN_SET_DPI_CONTEXT)(HANDLE);
+typedef UINT (WINAPI* PFN_GET_DPI_FOR_SYSTEM)(void);
+typedef UINT (WINAPI* PFN_GET_DPI_FOR_WINDOW)(HWND);
+
+static int Dpi(int value)
+{
+    return MulDiv(value, (int)g_dpi, 96);
+}
+
+static void EnableDpiAwareness(void)
+{
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    PFN_SET_DPI_CONTEXT set_context = user32
+        ? (PFN_SET_DPI_CONTEXT)GetProcAddress(user32, "SetProcessDpiAwarenessContext")
+        : NULL;
+    if (set_context && set_context((HANDLE)(LONG_PTR)-4)) return;
+    SetProcessDPIAware();
+}
+
+static UINT SystemDpi(void)
+{
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    PFN_GET_DPI_FOR_SYSTEM get_dpi = user32
+        ? (PFN_GET_DPI_FOR_SYSTEM)GetProcAddress(user32, "GetDpiForSystem")
+        : NULL;
+    UINT dpi = get_dpi ? get_dpi() : 96;
+    return dpi ? dpi : 96;
+}
+
+static UINT WindowDpi(HWND hwnd)
+{
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    PFN_GET_DPI_FOR_WINDOW get_dpi = user32
+        ? (PFN_GET_DPI_FOR_WINDOW)GetProcAddress(user32, "GetDpiForWindow")
+        : NULL;
+    UINT dpi = get_dpi ? get_dpi(hwnd) : g_dpi;
+    return dpi ? dpi : 96;
+}
+
+static void CreateUiFont(void)
+{
+    if (g_font) DeleteObject(g_font);
+    g_font = CreateFontW(-Dpi(16), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+}
+
+static void RememberLayout(HWND hwnd, int x, int y, int width, int height,
+                           BOOL use_font)
+{
+    if (!hwnd || g_layout_count >= MAX_LAYOUT) return;
+    LayoutItem* item = &g_layout[g_layout_count++];
+    item->hwnd = hwnd;
+    item->x = x;
+    item->y = y;
+    item->width = width;
+    item->height = height;
+    item->use_font = use_font;
+}
+
+static HWND CreateLayoutControl(HWND parent, const wchar_t* cls, const wchar_t* text,
+                                DWORD style, int x, int y, int width, int height,
+                                HMENU id, BOOL use_font)
+{
+    HWND hwnd = CreateWindowW(cls, text, style, Dpi(x), Dpi(y), Dpi(width),
+                              Dpi(height), parent, id, NULL, NULL);
+    if (!hwnd) return NULL;
+    RememberLayout(hwnd, x, y, width, height, use_font);
+    if (use_font) SetFont(hwnd);
+    return hwnd;
+}
+
+static void ApplyLayout(void)
+{
+    for (int i = 0; i < g_layout_count; ++i) {
+        LayoutItem* item = &g_layout[i];
+        SetWindowPos(item->hwnd, NULL, Dpi(item->x), Dpi(item->y),
+                     Dpi(item->width), Dpi(item->height),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        if (item->use_font) SetFont(item->hwnd);
+    }
+}
 
 static BOOL IsElevated(void)
 {
@@ -120,10 +232,11 @@ static BOOL RelaunchElevated(void)
     return TRUE;
 }
 
-static void AddChoice(const wchar_t* backend, const wchar_t* name, const wchar_t* id)
+static void AddChoice(OutputChoice* list, int* count, const wchar_t* backend,
+                      const wchar_t* name, const wchar_t* id)
 {
-    if (g_choice_count >= MAX_DEVICES || !name || !id || !*id) return;
-    OutputChoice* c = &g_choices[g_choice_count++];
+    if (*count >= MAX_DEVICES || !name || !id || !*id) return;
+    OutputChoice* c = &list[(*count)++];
     wcsncpy_s(c->name, 160, name, _TRUNCATE);
     wcsncpy_s(c->id, 512, id, _TRUNCATE);
     wcsncpy_s(c->backend, 32, backend, _TRUNCATE);
@@ -178,7 +291,7 @@ static BOOL WasapiExclusiveSupported(IAudioClient* client)
     return FALSE;
 }
 
-static void EnumerateWasapi(void)
+static void EnumerateWasapi(OutputChoice* list, int* count)
 {
     IMMDeviceEnumerator* enumr = NULL;
     if (FAILED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL,
@@ -192,9 +305,9 @@ static void EnumerateWasapi(void)
                                                     DEVICE_STATE_ACTIVE,
                                                     &collection)) &&
         collection) {
-        UINT count = 0;
-        collection->lpVtbl->GetCount(collection, &count);
-        for (UINT i = 0; i < count; ++i) {
+        UINT total = 0;
+        collection->lpVtbl->GetCount(collection, &total);
+        for (UINT i = 0; i < total; ++i) {
             IMMDevice* device = NULL;
             if (FAILED(collection->lpVtbl->Item(collection, i, &device)) || !device) continue;
 
@@ -224,7 +337,7 @@ static void EnumerateWasapi(void)
                                                        (void**)&client)) &&
                     client) {
                     if (WasapiExclusiveSupported(client)) {
-                        AddChoice(L"WASAPI exclusive",
+                        AddChoice(list, count, L"WASAPI exclusive",
                                   name[0] ? name : id, id);
                     }
                     client->lpVtbl->Release(client);
@@ -255,7 +368,7 @@ static BOOL TestAsioDriver(const wchar_t* clsid_text)
     return TRUE;
 }
 
-static void EnumerateAsio(void)
+static void EnumerateAsio(OutputChoice* list, int* count)
 {
     HKEY root = NULL;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ASIO", 0,
@@ -283,17 +396,76 @@ static void EnumerateAsio(void)
         RegCloseKey(sub);
 
         if (clsid[0] && TestAsioDriver(clsid)) {
-            AddChoice(L"ASIO", description[0] ? description : key, key);
+            AddChoice(list, count, L"ASIO", description[0] ? description : key, key);
         }
     }
     RegCloseKey(root);
 }
 
-static void EnumerateOutputs(void)
+static int EnumerateOutputs(OutputChoice* list)
 {
-    g_choice_count = 0;
-    EnumerateAsio();
-    EnumerateWasapi();
+    int count = 0;
+    EnumerateAsio(list, &count);
+    EnumerateWasapi(list, &count);
+    return count;
+}
+
+static DWORD WINAPI ScanThreadProc(void* param)
+{
+    HWND hwnd = (HWND)param;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    OutputChoice* list = (OutputChoice*)calloc(MAX_DEVICES, sizeof(*list));
+    g_scan_result.count = 0;
+    if (list) {
+        g_scan_result.count = EnumerateOutputs(list);
+        memcpy(g_scan_result.choices, list,
+               (size_t)g_scan_result.count * sizeof(*list));
+        free(list);
+    }
+    CoUninitialize();
+    PostMessageW(hwnd, WM_APP_SCAN_DONE, 0, 0);
+    return 0;
+}
+
+static void UpdateControlState(void)
+{
+    BOOL scanning = g_scan_running != 0;
+    EnableWindow(g_devices, !scanning);
+    EnableWindow(g_install, !scanning);
+    EnableWindow(g_uninstall, !scanning && g_installed);
+    EnableWindow(g_refresh, !scanning);
+    EnableWindow(g_apply, !scanning && g_choice_count > 0);
+}
+
+static void StartDeviceScan(HWND hwnd)
+{
+    if (InterlockedCompareExchange(&g_scan_running, 1, 0) != 0) return;
+    if (g_scan_thread) {
+        CloseHandle(g_scan_thread);
+        g_scan_thread = NULL;
+    }
+    SetWindowTextW(g_status, L"Status: Scanning output devices...");
+    UpdateControlState();
+    g_scan_thread = CreateThread(NULL, 0, ScanThreadProc, hwnd, 0, NULL);
+    if (!g_scan_thread) {
+        InterlockedExchange(&g_scan_running, 0);
+        RefreshStatus();
+    }
+}
+
+static void FinishDeviceScan(void)
+{
+    if (g_scan_thread) {
+        CloseHandle(g_scan_thread);
+        g_scan_thread = NULL;
+    }
+    g_choice_count = g_scan_result.count;
+    if (g_choice_count > 0) {
+        memcpy(g_choices, g_scan_result.choices,
+               (size_t)g_choice_count * sizeof(g_choices[0]));
+    }
+    InterlockedExchange(&g_scan_running, 0);
+    RefreshStatus();
 }
 
 static int SelectedChoice(void)
@@ -404,9 +576,8 @@ static void RefreshStatus(void)
     _snwprintf_s(text, 512, _TRUNCATE,
                  L"Location: %ls", Setup_InstallDir());
     SetWindowTextW(g_location, text);
-    EnableWindow(g_install, TRUE);
     SetWindowTextW(g_install, g_installed ? L"Reinstall" : L"Install");
-    EnableWindow(g_uninstall, g_installed);
+    UpdateControlState();
 }
 
 static void InstallBridge(HWND hwnd)
@@ -457,64 +628,67 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
     case WM_CREATE: {
-        g_font = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        g_dpi = WindowDpi(hwnd);
+        g_layout_count = 0;
+        CreateUiFont();
 
-        HWND title = CreateWindowW(L"STATIC", L"Apple Music ASIO",
-                                   WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
-                                   18, 14, 398, 24, hwnd, NULL, NULL, NULL);
-        SetFont(title);
+        CreateLayoutControl(hwnd, L"STATIC", L"Apple Music ASIO",
+                            WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+                            18, 14, 398, 24, NULL, TRUE);
 
-        g_status = CreateWindowW(L"STATIC", L"",
-                                 WS_CHILD | WS_VISIBLE | SS_LEFT | SS_LEFTNOWORDWRAP | SS_NOPREFIX,
-                                 18, 44, 398, 20, hwnd, (HMENU)IDC_STATUS, NULL, NULL);
-        SetFont(g_status);
+        g_status = CreateLayoutControl(hwnd, L"STATIC", L"",
+                                       WS_CHILD | WS_VISIBLE | SS_LEFT | SS_LEFTNOWORDWRAP | SS_NOPREFIX,
+                                       18, 44, 398, 20, (HMENU)IDC_STATUS, TRUE);
 
-        g_location = CreateWindowW(L"STATIC", L"",
-                                   WS_CHILD | WS_VISIBLE | SS_LEFT | SS_PATHELLIPSIS | SS_NOPREFIX,
-                                   18, 66, 398, 20, hwnd, NULL, NULL, NULL);
-        SetFont(g_location);
+        g_location = CreateLayoutControl(hwnd, L"STATIC", L"",
+                                         WS_CHILD | WS_VISIBLE | SS_LEFT | SS_PATHELLIPSIS | SS_NOPREFIX,
+                                         18, 66, 398, 20, NULL, TRUE);
 
-        HWND group = CreateWindowW(L"BUTTON", L"Output device",
-                                   WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                                   18, 98, 604, 184, hwnd, NULL, NULL, NULL);
-        SetFont(group);
+        CreateLayoutControl(hwnd, L"BUTTON", L"Output device",
+                            WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                            18, 98, 604, 184, NULL, TRUE);
 
-        g_devices = CreateWindowW(L"LISTBOX", L"",
-                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
-                                  LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-                                  30, 120, 580, 150, hwnd, (HMENU)IDC_DEVICES, NULL, NULL);
-        SetFont(g_devices);
+        g_devices = CreateLayoutControl(hwnd, L"LISTBOX", L"",
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
+                                        LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                                        30, 120, 580, 150, (HMENU)IDC_DEVICES, TRUE);
 
-        EnumerateOutputs();
+        g_install = CreateLayoutControl(hwnd, L"BUTTON", L"Install",
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                        18, 294, 140, 28, (HMENU)IDC_INSTALL, TRUE);
+        g_uninstall = CreateLayoutControl(hwnd, L"BUTTON", L"Uninstall",
+                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                          168, 294, 140, 28, (HMENU)IDC_UNINSTALL, TRUE);
+        g_refresh = CreateLayoutControl(hwnd, L"BUTTON", L"Refresh",
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                        318, 294, 100, 28, (HMENU)IDC_REFRESH, TRUE);
+        g_apply = CreateLayoutControl(hwnd, L"BUTTON", L"Apply",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                      468, 294, 70, 28, (HMENU)IDC_APPLY, TRUE);
+        g_close = CreateLayoutControl(hwnd, L"BUTTON", L"Close",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                      548, 294, 74, 28, (HMENU)IDC_CLOSE, TRUE);
 
-        g_install = CreateWindowW(L"BUTTON", L"Install",
-                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                  18, 294, 140, 28, hwnd, (HMENU)IDC_INSTALL, NULL, NULL);
-        g_uninstall = CreateWindowW(L"BUTTON", L"Uninstall",
-                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                    168, 294, 140, 28, hwnd, (HMENU)IDC_UNINSTALL, NULL, NULL);
-        HWND refresh = CreateWindowW(L"BUTTON", L"Refresh",
-                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                     318, 294, 100, 28, hwnd, (HMENU)IDC_REFRESH, NULL, NULL);
-        HWND apply = CreateWindowW(L"BUTTON", L"Apply",
-                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                   468, 294, 70, 28, hwnd, (HMENU)IDC_APPLY, NULL, NULL);
-        HWND close = CreateWindowW(L"BUTTON", L"Close",
-                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                   548, 294, 74, 28, hwnd, (HMENU)IDC_CLOSE, NULL, NULL);
-        SetFont(g_install);
-        SetFont(g_uninstall);
-        SetFont(refresh);
-        SetFont(apply);
-        SetFont(close);
+        CreateLayoutControl(hwnd, L"STATIC", L"Restart Apple Music after a change.",
+                            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_LEFTNOWORDWRAP | SS_NOPREFIX,
+                            18, 332, 604, 20, NULL, TRUE);
 
-        HWND hint = CreateWindowW(L"STATIC", L"Restart Apple Music after a change.",
-                                  WS_CHILD | WS_VISIBLE | SS_LEFT | SS_LEFTNOWORDWRAP | SS_NOPREFIX,
-                                  18, 332, 604, 20, hwnd, NULL, NULL, NULL);
-        SetFont(hint);
         RefreshStatus();
+        StartDeviceScan(hwnd);
+        return 0;
+    }
+    case WM_APP_SCAN_DONE:
+        FinishDeviceScan();
+        return 0;
+    case WM_DPICHANGED: {
+        g_dpi = HIWORD(wp);
+        RECT* suggested = (RECT*)lp;
+        SetWindowPos(hwnd, NULL, suggested->left, suggested->top,
+                     suggested->right - suggested->left,
+                     suggested->bottom - suggested->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        CreateUiFont();
+        ApplyLayout();
         return 0;
     }
     case WM_COMMAND:
@@ -526,8 +700,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             UninstallBridge(hwnd);
             return 0;
         case IDC_REFRESH:
-            EnumerateOutputs();
-            RefreshStatus();
+            StartDeviceScan(hwnd);
             return 0;
         case IDC_APPLY: {
             int index = SelectedChoice();
@@ -563,6 +736,10 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        if (g_scan_thread) {
+            CloseHandle(g_scan_thread);
+            g_scan_thread = NULL;
+        }
         if (g_font) DeleteObject(g_font);
         PostQuitMessage(0);
         return 0;
@@ -574,7 +751,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, LPWSTR command_line,
 {
     (void)previous;
     (void)command_line;
-    SetProcessDPIAware();
+    EnableDpiAwareness();
+    g_dpi = SystemDpi();
 
     if (!IsElevated()) {
         if (!RelaunchElevated() && GetLastError() != ERROR_CANCELLED) {
@@ -605,7 +783,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, LPWSTR command_line,
 
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Apple Music ASIO",
                                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                                CW_USEDEFAULT, CW_USEDEFAULT, 650, 410,
+                                CW_USEDEFAULT, CW_USEDEFAULT, Dpi(650), Dpi(410),
                                 NULL, NULL, instance, NULL);
     if (!hwnd) return 1;
     ShowWindow(hwnd, show);
