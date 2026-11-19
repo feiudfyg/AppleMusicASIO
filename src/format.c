@@ -5,17 +5,6 @@ static const GUID SUBTYPE_PCM =
 static const GUID SUBTYPE_FLOAT =
     { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
 
-const char* Format_KindName(AmbSampleKind kind)
-{
-    switch (kind) {
-    case AMB_SAMPLE_F32: return "float32";
-    case AMB_SAMPLE_S16: return "pcm16";
-    case AMB_SAMPLE_S24: return "pcm24";
-    case AMB_SAMPLE_S32: return "pcm32";
-    default: return "?";
-    }
-}
-
 void Format_Make(AmbAudioFormat* f, UINT32 rate, UINT32 channels,
                  AmbSampleKind kind, UINT32 valid_bits)
 {
@@ -130,11 +119,6 @@ BOOL Format_Parse(AmbAudioFormat* f, const WAVEFORMATEX* wf)
         f->kind = AMB_SAMPLE_S32;
     }
     return TRUE;
-}
-
-void Format_Copy(AmbAudioFormat* dst, const AmbAudioFormat* src)
-{
-    if (dst && src) *dst = *src;
 }
 
 WAVEFORMATEX* Format_AllocCo(const AmbAudioFormat* f)

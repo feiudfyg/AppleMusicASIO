@@ -36,7 +36,6 @@ int Asio_EnumDrivers(AsioDriverInfo* out, int max_count);
 BOOL Asio_FindDriver(const wchar_t* wanted, AsioDriverInfo* out);
 BOOL Asio_Available(const wchar_t* wanted);
 
-HRESULT AsioHost_Probe(double rate, int channels, int buffer_frames, AsioFormatInfo* out);
 HRESULT AsioHost_OpenStream(double rate, int channels, int buffer_frames, AsioFormatInfo* out);
 void AsioHost_SetConsumer(const AsioConsumer* consumer);
 HRESULT AsioHost_Start(void);

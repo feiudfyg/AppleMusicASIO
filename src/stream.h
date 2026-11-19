@@ -36,8 +36,6 @@ struct Stream {
     IAudioClient* client;
 
     AmbAudioFormat app_fmt;
-    AmbAudioFormat plan_fmt;
-    BOOL have_plan;
 
     struct AmbSink* sink;
     RealClientFns real_fns;
@@ -89,7 +87,6 @@ void Stream_ScheduleClose(Stream* s, DWORD delay_ms);
 BOOL Stream_EnsureCaptureSink(Stream* s);
 BOOL Stream_WriteCapture(Stream* s, const void* data, uint32_t frames);
 void Stream_Signal(Stream* s);
-void Stream_GetStats(Stream* s, LONG64* frames);
 LONG64 Stream_GetAppFramesPlayed(Stream* s);
 
 IAudioRenderClient* Stream_GetRenderClient(Stream* s);

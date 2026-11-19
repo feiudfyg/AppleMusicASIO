@@ -24,8 +24,6 @@ typedef struct AmbAudioFormat {
 BOOL Format_Parse(AmbAudioFormat* f, const WAVEFORMATEX* wf);
 void Format_Make(AmbAudioFormat* f, UINT32 rate, UINT32 channels,
                  AmbSampleKind kind, UINT32 valid_bits);
-void Format_Copy(AmbAudioFormat* dst, const AmbAudioFormat* src);
 WAVEFORMATEX* Format_AllocCo(const AmbAudioFormat* f);
 BOOL Format_Equal(const AmbAudioFormat* a, const AmbAudioFormat* b);
-const char* Format_KindName(AmbSampleKind kind);
 void Format_ToString(const AmbAudioFormat* f, char* buf, size_t count);

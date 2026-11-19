@@ -5,6 +5,11 @@ obj/
 *.suo
 .vs/
 *.obj
+/bridge.lib
+/bridge.exp
+
+# Release artifacts
+/release/
 
 # Runtime artefacts
 AMAudioBridge.log

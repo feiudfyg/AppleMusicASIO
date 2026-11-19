@@ -716,36 +716,6 @@ static ULONG STDMETHODCALLTYPE Hook_Release(IAudioClient* This)
     return refs;
 }
 
-static BOOL IsFloatFormat(const WAVEFORMATEX* w)
-{
-    if (!w) return FALSE;
-    if (w->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return TRUE;
-    if (w->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
-        w->cbSize >= sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)) {
-        static const GUID float_subtype = {
-            0x00000003, 0x0000, 0x0010,
-            {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
-        const WAVEFORMATEXTENSIBLE* e = (const WAVEFORMATEXTENSIBLE*)w;
-        return IsEqualGUID(&e->SubFormat, &float_subtype);
-    }
-    return FALSE;
-}
-
-static BOOL IsSupportedSourceRate(uint32_t rate)
-{
-    switch (rate) {
-    case 44100:
-    case 48000:
-    case 88200:
-    case 96000:
-    case 176400:
-    case 192000:
-        return TRUE;
-    default:
-        return FALSE;
-    }
-}
-
 static HRESULT STDMETHODCALLTYPE Hook_GetMixFormat(IAudioClient* This, WAVEFORMATEX** format)
 {
     VtblCtx* c = CtxForObj(This);
@@ -790,14 +760,6 @@ static HRESULT STDMETHODCALLTYPE Hook_IsFormatSupported(IAudioClient* This,
         }
         if (closest) *closest = Format_AllocCo(&s->app_fmt);
         return S_FALSE;
-    }
-
-    if (s && s->have_plan && format) {
-        AmbAudioFormat f;
-        if (Format_Parse(&f, format) && Format_Equal(&f, &s->plan_fmt)) {
-            if (closest) *closest = NULL;
-            return S_OK;
-        }
     }
 
     return orig(This, share, format, closest);

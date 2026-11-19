@@ -7,9 +7,6 @@
 #include "setup_common.h"
 
 static HMODULE g_module = NULL;
-static HANDLE g_instance_event = NULL;
-static HANDLE g_init_done = NULL;
-static volatile LONG g_init_thread_id = 0;
 static BOOL g_target_process = FALSE;
 
 static BOOL ProcessNameIs(const wchar_t* wanted)
@@ -30,14 +27,8 @@ static BOOL IsBridgeTarget(void)
 static DWORD WINAPI BridgeInitThread(void* param)
 {
     AMB_UNUSED(param);
-    InterlockedExchange(&g_init_thread_id, (LONG)GetCurrentThreadId());
     Log_Init(g_module);
     Config_Load();
-
-    wchar_t event_name[64];
-    _snwprintf_s(event_name, 64, _TRUNCATE, L"Local\\AMAudioBridge_%lu",
-                 (unsigned long)GetCurrentProcessId());
-    g_instance_event = CreateEventW(NULL, TRUE, FALSE, event_name);
 
     wchar_t junction[512];
     if (Setup_EnsurePreferencesJunction(FALSE, junction, 512)) {
@@ -48,13 +39,11 @@ static DWORD WINAPI BridgeInitThread(void* param)
 
     if (g_cfg.mode == AMB_MODE_OFF) {
         LOGI("bridge disabled by configuration");
-        if (g_init_done) SetEvent(g_init_done);
         return 0;
     }
 
     if (!Hooks_Install()) {
         LOGE("hook installation failed");
-        if (g_init_done) SetEvent(g_init_done);
         return 0;
     }
 
@@ -69,7 +58,6 @@ static DWORD WINAPI BridgeInitThread(void* param)
 
     LOGI("bridge ready (%u.%u.%u)",
          AMB_VERSION_MAJOR, AMB_VERSION_MINOR, AMB_VERSION_PATCH);
-    if (g_init_done) SetEvent(g_init_done);
     return 0;
 }
 
@@ -81,40 +69,11 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         DisableThreadLibraryCalls(module);
         g_target_process = IsBridgeTarget();
         if (g_target_process) {
-            g_init_done = CreateEventW(NULL, TRUE, FALSE, NULL);
             HANDLE thread = CreateThread(NULL, 0, BridgeInitThread, NULL, 0, NULL);
             if (thread) CloseHandle(thread);
         }
     }
     return TRUE;
-}
-
-static HRESULT ForwardClassObject(REFCLSID clsid, REFIID iid, void** ppv)
-{
-    wchar_t path[MAX_PATH];
-    UINT n = GetSystemDirectoryW(path, MAX_PATH);
-    if (!n || n + 16 >= MAX_PATH) return REGDB_E_CLASSNOTREG;
-    wcscat_s(path, MAX_PATH, L"\\MMDevApi.dll");
-    HMODULE real = LoadLibraryW(path);
-    if (!real) return REGDB_E_CLASSNOTREG;
-    typedef HRESULT (WINAPI* PFN_GET_CLASS)(REFCLSID, REFIID, void**);
-    PFN_GET_CLASS fn = (PFN_GET_CLASS)GetProcAddress(real, "DllGetClassObject");
-    if (!fn) return REGDB_E_CLASSNOTREG;
-    return fn(clsid, iid, ppv);
-}
-
-STDAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void** ppv)
-{
-    if (g_target_process && g_init_done &&
-        (DWORD)InterlockedCompareExchange(&g_init_thread_id, 0, 0) != GetCurrentThreadId()) {
-        WaitForSingleObject(g_init_done, 5000);
-    }
-    return ForwardClassObject(clsid, iid, ppv);
-}
-
-STDAPI DllCanUnloadNow(void)
-{
-    return g_target_process ? S_FALSE : S_OK;
 }
 
 __declspec(dllexport) DWORD AMAudioBridge_GetVersion(void)

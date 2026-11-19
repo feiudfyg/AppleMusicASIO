@@ -872,11 +872,6 @@ LONG64 Stream_GetAppFramesPlayed(Stream* s)
     return played;
 }
 
-void Stream_GetStats(Stream* s, LONG64* frames)
-{
-    if (frames && s) *frames = InterlockedCompareExchange64(&s->frames_played, 0, 0);
-}
-
 BOOL Stream_BeginFake(Stream* s, const AmbAudioFormat* fmt, int mode,
                       const RealClientFns* real_fns)
 {

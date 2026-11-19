@@ -320,34 +320,6 @@ static HRESULT QueryDriverShape(int channels_requested, AsioFormatInfo* out)
     return S_OK;
 }
 
-typedef struct ProbeArgs {
-    double rate;
-    int channels;
-    int buffer_frames;
-    AsioFormatInfo* out;
-} ProbeArgs;
-
-static HRESULT ProbeTask(void* param)
-{
-    ProbeArgs* a = (ProbeArgs*)param;
-    HRESULT hr = EnsureAsioObject();
-    if (FAILED(hr)) return hr;
-
-    if (g_asio.have_buffers) {
-        if (a->rate <= 0) a->rate = g_asio.rate;
-        if (a->rate != g_asio.rate &&
-            IASIO_CALL(g_asio.asio, canSampleRate, a->rate) != ASE_OK) {
-            return E_FAIL;
-        }
-        HRESULT probe_hr = QueryDriverShape(a->channels, a->out);
-        if (SUCCEEDED(probe_hr) && a->out) a->out->rate = a->rate;
-        return probe_hr;
-    }
-
-    if (!SetExactSampleRate(a->rate)) return E_FAIL;
-    return QueryDriverShape(a->channels, a->out);
-}
-
 typedef struct OpenArgs {
     double rate;
     int channels;
@@ -663,20 +635,6 @@ static HRESULT CtlCall(HRESULT (*fn)(void*), void* arg)
     g_ctl_fn = NULL;
     g_ctl_arg = NULL;
     LeaveCriticalSection(&g_ctl_call_cs);
-    return hr;
-}
-
-HRESULT AsioHost_Probe(double rate, int channels, int buffer_frames, AsioFormatInfo* out)
-{
-    ProbeArgs args;
-    ZeroMemory(&args, sizeof(args));
-    args.rate = rate;
-    args.channels = channels;
-    args.buffer_frames = buffer_frames;
-    args.out = out;
-    if (out) ZeroMemory(out, sizeof(*out));
-    HRESULT hr = CtlCall(ProbeTask, &args);
-    if (FAILED(hr)) LOGE("ASIO: probe failed (hr=0x%08lx)", (unsigned long)hr);
     return hr;
 }
 

@@ -10,7 +10,6 @@ typedef struct AsioSink {
     AmbAudioFormat fmt;
     AsioFormatInfo info;
     AmbRing* ring;
-    BOOL persistent;
 } AsioSink;
 
 BOOL Asio_MapNativeFormat(long type, UINT32 rate, UINT32 channels, AmbAudioFormat* out)
@@ -66,7 +65,6 @@ static HRESULT AsioSink_Open(AmbSink* base, Stream* stream, const AmbAudioFormat
     AsioSink* sink = (AsioSink*)base;
     sink->stream = stream;
     sink->fmt = *fmt;
-    sink->persistent = FALSE;
 
     HRESULT hr = AsioHost_OpenStream((double)fmt->rate, (int)fmt->channels,
                                      g_cfg.asio_buffer_frames, &sink->info);
@@ -155,16 +153,7 @@ static HRESULT AsioSink_Start(AmbSink* base)
 
 static void AsioSink_Stop(AmbSink* base)
 {
-    AsioSink* sink = (AsioSink*)base;
-    if (sink->persistent) {
-        /* Keep the ASIO driver and its buffers alive for the whole Apple
-           Music session.  Stream switches only swap the consumer, so the
-           driver never goes through a stop/start transient. */
-        AsioHost_SilenceOutputs();
-        LOGI("ASIO: persistent stream kept running");
-        return;
-    }
-
+    AMB_UNUSED(base);
     AsioHost_Stop();
     LONG64 frames = 0;
     LONG underruns = 0;
@@ -179,11 +168,7 @@ static void AsioSink_Stop(AmbSink* base)
 
 static void AsioSink_Close(AmbSink* base)
 {
-    AsioSink* sink = (AsioSink*)base;
-    if (sink->persistent) {
-        AsioHost_DetachConsumer(sink->ring);
-        return;
-    }
+    AMB_UNUSED(base);
     AsioHost_CloseStream();
     AsioHost_Close();
 }
