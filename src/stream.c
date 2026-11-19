@@ -148,9 +148,10 @@ static HRESULT STDMETHODCALLTYPE Render_ReleaseBuffer(IAudioRenderClient* This,
     }
     UINT32 written = Ring_Write(&s->ring, s->staging, n);
     if (written < n) {
-        if ((InterlockedIncrement(&g_render_dropped) & 0x3F) == 1) {
-            LOGW("render: ring full, dropped %lu frames (total drops %lu)",
-                 (unsigned long)(n - written), (unsigned long)g_render_dropped);
+        LONG drops = InterlockedIncrement(&g_render_dropped);
+        if ((drops & 0x3F) == 1) {
+            LOGW("render: ring full, dropped %lu frames (total drops %ld)",
+                 (unsigned long)(n - written), (long)drops);
         }
     }
     self->requested = 0;

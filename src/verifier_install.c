@@ -147,6 +147,7 @@ static BOOL HashFile(const wchar_t* path, wchar_t* hex, DWORD hexCount)
     DWORD result = 0;
     BYTE digest[64];
     HANDLE file = INVALID_HANDLE_VALUE;
+    PBYTE buffer = NULL;
     BOOL ok = FALSE;
 
     if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0))) goto cleanup;
@@ -164,10 +165,11 @@ static BOOL HashFile(const wchar_t* path, wchar_t* hex, DWORD hexCount)
                        NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     if (file == INVALID_HANDLE_VALUE) goto cleanup;
 
-    BYTE buffer[65536];
+    buffer = (PBYTE)HeapAlloc(GetProcessHeap(), 0, 65536);
+    if (!buffer) goto cleanup;
     DWORD read = 0;
     for (;;) {
-        if (!ReadFile(file, buffer, sizeof(buffer), &read, NULL)) goto cleanup;
+        if (!ReadFile(file, buffer, 65536, &read, NULL)) goto cleanup;
         if (read == 0) break;
         if (!BCRYPT_SUCCESS(BCryptHashData(hash, buffer, read, 0))) goto cleanup;
     }
@@ -180,6 +182,7 @@ static BOOL HashFile(const wchar_t* path, wchar_t* hex, DWORD hexCount)
 
 cleanup:
     if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    if (buffer) HeapFree(GetProcessHeap(), 0, buffer);
     if (hash) BCryptDestroyHash(hash);
     if (hashObject) HeapFree(GetProcessHeap(), 0, hashObject);
     if (alg) BCryptCloseAlgorithmProvider(alg, 0);
@@ -278,6 +281,7 @@ static BOOL SameFile(const wchar_t* a, const wchar_t* b)
 static LONG ReadStringValue(HKEY key, const wchar_t* name, wchar_t* out, DWORD count,
                             DWORD* type, BOOL* present)
 {
+    if (!out || count == 0) return ERROR_INVALID_PARAMETER;
     DWORD bytes = count * sizeof(wchar_t);
     DWORD valueType = 0;
     LONG rc = RegQueryValueExW(key, name, NULL, &valueType, (BYTE*)out, &bytes);
@@ -492,8 +496,8 @@ static BOOL ReplaceShim(const wchar_t* source, const wchar_t* target,
     }
 
     wchar_t backup[MAX_PATH];
-    _snwprintf_s(backup, MAX_PATH, _TRUNCATE, L"%s.old.%lu", target,
-                 (unsigned long)GetTickCount());
+    _snwprintf_s(backup, MAX_PATH, _TRUNCATE, L"%s.old.%llu", target,
+                 (unsigned long long)GetTickCount64());
     if (!MoveFileExW(target, backup, MOVEFILE_REPLACE_EXISTING)) {
         SetError(message, count, L"Could not replace the loaded shim", GetLastError());
         return FALSE;

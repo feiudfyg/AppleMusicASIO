@@ -390,9 +390,19 @@ static void EnumerateAsio(OutputChoice* list, int* count)
         wchar_t clsid[128] = L"";
         DWORD type = 0;
         DWORD bytes = (DWORD)sizeof(description);
-        RegQueryValueExW(sub, L"Description", NULL, &type, (BYTE*)description, &bytes);
+        if (RegQueryValueExW(sub, L"Description", NULL, &type,
+                             (BYTE*)description, &bytes) != ERROR_SUCCESS) {
+            description[0] = 0;
+        } else {
+            description[159] = 0;
+        }
         bytes = (DWORD)sizeof(clsid);
-        RegQueryValueExW(sub, L"CLSID", NULL, &type, (BYTE*)clsid, &bytes);
+        if (RegQueryValueExW(sub, L"CLSID", NULL, &type,
+                             (BYTE*)clsid, &bytes) != ERROR_SUCCESS) {
+            clsid[0] = 0;
+        } else {
+            clsid[127] = 0;
+        }
         RegCloseKey(sub);
 
         if (clsid[0] && TestAsioDriver(clsid)) {
@@ -413,8 +423,10 @@ static int EnumerateOutputs(OutputChoice* list)
 static DWORD WINAPI ScanThreadProc(void* param)
 {
     HWND hwnd = (HWND)param;
-    CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    OutputChoice* list = (OutputChoice*)calloc(MAX_DEVICES, sizeof(*list));
+    HRESULT co_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    BOOL com_ready = SUCCEEDED(co_hr) || co_hr == RPC_E_CHANGED_MODE;
+    OutputChoice* list = com_ready
+        ? (OutputChoice*)calloc(MAX_DEVICES, sizeof(*list)) : NULL;
     g_scan_result.count = 0;
     if (list) {
         g_scan_result.count = EnumerateOutputs(list);
@@ -422,7 +434,7 @@ static DWORD WINAPI ScanThreadProc(void* param)
                (size_t)g_scan_result.count * sizeof(*list));
         free(list);
     }
-    CoUninitialize();
+    if (SUCCEEDED(co_hr)) CoUninitialize();
     PostMessageW(hwnd, WM_APP_SCAN_DONE, 0, 0);
     return 0;
 }
@@ -747,7 +759,8 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, LPWSTR command_line, int show)
+int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE previous,
+                    _In_ LPWSTR command_line, _In_ int show)
 {
     (void)previous;
     (void)command_line;
@@ -767,7 +780,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, LPWSTR command_line,
         return 0;
     }
 
-    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    HRESULT co_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (FAILED(co_hr) && co_hr != RPC_E_CHANGED_MODE) {
+        MessageBoxW(NULL, L"COM initialization failed.", L"Apple Music ASIO",
+                    MB_ICONERROR | MB_OK);
+        return 1;
+    }
 
     WNDCLASSEXW wc;
     ZeroMemory(&wc, sizeof(wc));

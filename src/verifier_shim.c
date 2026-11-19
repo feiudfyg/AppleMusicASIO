@@ -131,6 +131,7 @@ static BOOL HashFile(const wchar_t* path, wchar_t* hex, DWORD hexCount)
     DWORD result = 0;
     BYTE digest[64];
     HANDLE file = INVALID_HANDLE_VALUE;
+    PBYTE buffer = NULL;
     BOOL ok = FALSE;
 
     if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0))) goto cleanup;
@@ -148,10 +149,11 @@ static BOOL HashFile(const wchar_t* path, wchar_t* hex, DWORD hexCount)
                        NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     if (file == INVALID_HANDLE_VALUE) goto cleanup;
 
-    BYTE buffer[65536];
+    buffer = (PBYTE)HeapAlloc(GetProcessHeap(), 0, 65536);
+    if (!buffer) goto cleanup;
     DWORD read = 0;
     for (;;) {
-        if (!ReadFile(file, buffer, sizeof(buffer), &read, NULL)) goto cleanup;
+        if (!ReadFile(file, buffer, 65536, &read, NULL)) goto cleanup;
         if (read == 0) break;
         if (!BCRYPT_SUCCESS(BCryptHashData(hash, buffer, read, 0))) goto cleanup;
     }
@@ -164,6 +166,7 @@ static BOOL HashFile(const wchar_t* path, wchar_t* hex, DWORD hexCount)
 
 cleanup:
     if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    if (buffer) HeapFree(GetProcessHeap(), 0, buffer);
     if (hash) BCryptDestroyHash(hash);
     if (hashObject) HeapFree(GetProcessHeap(), 0, hashObject);
     if (alg) BCryptCloseAlgorithmProvider(alg, 0);
@@ -172,6 +175,7 @@ cleanup:
 
 static BOOL GetMachineDir(wchar_t* out, DWORD count)
 {
+    if (!out || count == 0) return FALSE;
     HKEY key = NULL;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, MACHINE_KEY, 0,
                       KEY_READ | KEY_WOW64_64KEY, &key) == ERROR_SUCCESS) {

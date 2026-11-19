@@ -1,0 +1,20 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        shell: pwsh
+        run: .\build.ps1 -OutputDir bin/x64/Release/ci
+      - name: Unit tests
+        shell: pwsh
+        run: .\bin\x64\Release\ci\AMUnitTests.exe
+      - name: Static analysis
+        shell: pwsh
+        run: .\build.ps1 -OutputDir bin/x64/Release/analyze -Analyze

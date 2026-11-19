@@ -1087,7 +1087,8 @@ static OSStatus Hook_AudioConverterFillComplexBuffer(void* converter, void* inpu
     static volatile LONG format_logs = 0;
     AudioStreamBasicDescription dst = {0};
     BOOL have_dst = LookupConverterDst(converter, &dst);
-    if (!have_dst && g_converter_get_property && format_logs < 20) {
+    if (!have_dst && g_converter_get_property &&
+        InterlockedCompareExchange(&format_logs, 0, 0) < 20) {
         uint32_t size = sizeof(dst);
         OSStatus hr = g_converter_get_property(converter, 0x61636f64u, &size, &dst);
         have_dst = hr == 0;
@@ -1116,7 +1117,8 @@ static OSStatus Hook_AudioConverterFillComplexBuffer(void* converter, void* inpu
                  selected ? "switched" : "selected", converter,
                  (unsigned long)out_rate, (unsigned long)dst.mFormatFlags);
         }
-        if (g_capture_decoder == converter) {
+        if (InterlockedCompareExchangePointer((PVOID volatile*)&g_capture_decoder,
+                                              NULL, NULL) == converter) {
             InterlockedExchange(&g_decoder_capture_active, 1);
             InterlockedExchange64(&g_decoder_last_write, (LONG64)GetTickCount64());
             CapturePcmBuffer((const AudioBufferList*)output, *packets,
@@ -1274,7 +1276,8 @@ static int PatchModuleSafe(HMODULE module, const wchar_t* module_name)
 {
     __try {
         return PatchModule(module, module_name);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
+                    ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         return 0;
     }
 }

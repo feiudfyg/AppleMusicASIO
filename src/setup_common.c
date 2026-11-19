@@ -44,6 +44,7 @@ static void SetMessage(wchar_t* message, size_t count, const wchar_t* text)
 static BOOL ReadRegString(HKEY root, const wchar_t* key, const wchar_t* value,
                           wchar_t* out, DWORD count, DWORD* type)
 {
+    if (!out || count == 0) return FALSE;
     HKEY h = NULL;
     if (RegOpenKeyExW(root, key, 0, KEY_READ | KEY_WOW64_64KEY, &h) != ERROR_SUCCESS) {
         return FALSE;
@@ -153,8 +154,8 @@ static BOOL ReplaceFileIfNeeded(const wchar_t* source, const wchar_t* target,
     if (GetFileAttributesW(target) == INVALID_FILE_ATTRIBUTES) return FALSE;
 
     wchar_t backup[MAX_PATH];
-    _snwprintf_s(backup, MAX_PATH, _TRUNCATE, L"%s.old.%lu",
-                 target, (unsigned long)GetTickCount());
+    _snwprintf_s(backup, MAX_PATH, _TRUNCATE, L"%s.old.%llu",
+                 target, (unsigned long long)GetTickCount64());
     if (!MoveFileExW(target, backup, MOVEFILE_REPLACE_EXISTING)) {
         *error = GetLastError();
         return FALSE;
@@ -177,25 +178,42 @@ static BOOL GetReparseTarget(const wchar_t* path, wchar_t* out, DWORD count)
                            NULL, OPEN_EXISTING,
                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (h == INVALID_HANDLE_VALUE) return FALSE;
-    BYTE buffer[32768];
+    BYTE* buffer = (BYTE*)malloc(32768);
+    if (!buffer) {
+        CloseHandle(h);
+        return FALSE;
+    }
     DWORD returned = 0;
     BOOL ok = DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, NULL, 0, buffer,
-                              sizeof(buffer), &returned, NULL);
+                              32768, &returned, NULL);
     CloseHandle(h);
-    if (!ok || returned < sizeof(ULONG) + 8) return FALSE;
+    if (!ok || returned < sizeof(ULONG) + 8) {
+        free(buffer);
+        return FALSE;
+    }
 
     MyReparseBuffer* r = (MyReparseBuffer*)buffer;
-    if (r->ReparseTag != IO_REPARSE_TAG_MOUNT_POINT) return FALSE;
+    if (r->ReparseTag != IO_REPARSE_TAG_MOUNT_POINT) {
+        free(buffer);
+        return FALSE;
+    }
     USHORT offset = r->MountPointReparseBuffer.SubstituteNameOffset;
     USHORT length = r->MountPointReparseBuffer.SubstituteNameLength;
     const BYTE* base = (const BYTE*)&r->MountPointReparseBuffer +
                        offsetof(MyMountPoint, PathBuffer);
-    if ((DWORD)offset + length + sizeof(wchar_t) > returned) return FALSE;
+    if ((DWORD)offset + length + sizeof(wchar_t) > returned) {
+        free(buffer);
+        return FALSE;
+    }
     wchar_t name[MAX_PATH * 2];
     DWORD chars = length / sizeof(wchar_t);
-    if (chars >= MAX_PATH * 2) return FALSE;
+    if (chars >= MAX_PATH * 2) {
+        free(buffer);
+        return FALSE;
+    }
     memcpy(name, base + offset, length);
     name[chars] = 0;
+    free(buffer);
     const wchar_t* p = name;
     if (!wcsncmp(p, L"\\??\\", 4)) p += 4;
     wcsncpy_s(out, count, p, _TRUNCATE);

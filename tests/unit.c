@@ -27,20 +27,34 @@ static void TestFormat(void)
     Check(co && co->wFormatTag == WAVE_FORMAT_EXTENSIBLE && co->cbSize == 22,
           "alloc extensible format");
     if (co) CoTaskMemFree(co);
+
+    Check(!Format_Parse(&parsed, NULL), "reject null format");
+    AmbAudioFormat other;
+    Format_Make(&other, 48000, 2, AMB_SAMPLE_F32, 32);
+    Check(!Format_Equal(&source, &other), "format mismatch");
 }
 
 static void TestRing(void)
 {
     AmbRing ring;
     Check(Ring_Init(&ring, 64, 8), "ring init");
-    uint8_t input[32 * 8];
-    uint8_t output[32 * 8];
+    uint8_t input[64 * 8];
+    uint8_t output[64 * 8];
     memset(input, 0x5A, sizeof(input));
     Check(Ring_Write(&ring, input, 32) == 32, "ring write");
     Check(Ring_Fill(&ring) == 32, "ring fill");
     Check(Ring_Read(&ring, output, 32) == 32, "ring read");
-    Check(memcmp(input, output, sizeof(input)) == 0, "ring data");
+    Check(memcmp(input, output, 32 * 8) == 0, "ring data");
     Check(Ring_Fill(&ring) == 0, "ring empty");
+
+    memset(input, 0x3C, sizeof(input));
+    Check(Ring_Write(&ring, input, 48) == 48, "ring partial");
+    Check(Ring_Write(&ring, input, 48) == 16, "ring capacity");
+    Check(Ring_Write(&ring, input, 1) == 0, "ring full");
+    Check(Ring_ReadZero(&ring, output, 64) == 64, "ring wrap read");
+    Check(Ring_Fill(&ring) == 0, "ring wrap empty");
+    Check(!Ring_Init(NULL, 16, 4), "reject null ring");
+    Ring_Free(&ring);
     Ring_Free(&ring);
 }
 

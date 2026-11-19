@@ -211,8 +211,8 @@ static int Run(int argc, wchar_t** argv)
                 phase += step;
                 if (phase > 2.0 * 3.14159265358979323846) phase -= 2.0 * 3.14159265358979323846;
                 int32_t q = (int32_t)llrint((double)v *
-                                            (double)(1 << (fmt.valid_bits - 1)));
-                int32_t x = q << (fmt.bits - fmt.valid_bits);
+                                            (double)(1ull << (fmt.valid_bits - 1)));
+                int32_t x = (int32_t)((uint32_t)q << (fmt.bits - fmt.valid_bits));
                 for (UINT32 c = 0; c < channels; ++c) out[i * channels + c] = x;
             }
         }

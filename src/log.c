@@ -135,14 +135,6 @@ void Log_Write(int level, const char* file, int line, const char* fmt, ...)
     SYSTEMTIME st;
     GetLocalTime(&st);
 
-    char msg[2048];
-    va_list ap;
-    va_start(ap, fmt);
-    int used = vsnprintf(msg, sizeof(msg) - 2, fmt, ap);
-    va_end(ap);
-    if (used < 0) return;
-    if (used > (int)sizeof(msg) - 2) used = (int)sizeof(msg) - 2;
-
     char linebuf[2304];
     int prefix = snprintf(linebuf, sizeof(linebuf),
                           "%02u:%02u:%02u.%03u [%5lu] %-5s ",
@@ -150,14 +142,21 @@ void Log_Write(int level, const char* file, int line, const char* fmt, ...)
                           (unsigned long)GetCurrentThreadId(),
                           level == 0 ? "ERROR" : level == 1 ? "WARN" :
                           level == 2 ? "INFO" : level == 3 ? "DEBUG" : "TRACE");
-    if (prefix < 0) prefix = 0;
-    if (prefix > (int)sizeof(linebuf) - 2) prefix = (int)sizeof(linebuf) - 2;
+    if (prefix < 0) return;
+    if (prefix > (int)sizeof(linebuf) - 3) prefix = (int)sizeof(linebuf) - 3;
 
-    int copy = (int)strlen(msg);
-    if (copy > (int)sizeof(linebuf) - prefix - 2) copy = (int)sizeof(linebuf) - prefix - 2;
-    memcpy(linebuf + prefix, msg, (size_t)copy);
-    linebuf[prefix + copy] = '\n';
-    linebuf[prefix + copy + 1] = 0;
+    int room = (int)sizeof(linebuf) - prefix - 2;
+    va_list ap;
+    va_start(ap, fmt);
+    int used = vsnprintf(linebuf + prefix, (size_t)room, fmt, ap);
+    va_end(ap);
+    if (used < 0) used = 0;
+    if (used >= room) used = room - 1;
+
+    size_t total = (size_t)prefix + (size_t)used;
+    if (total + 1 >= sizeof(linebuf)) total = sizeof(linebuf) - 2;
+    linebuf[total] = '\n';
+    linebuf[total + 1] = 0;
 
     if (level <= 0) {
         OutputDebugStringA(linebuf);
@@ -166,7 +165,7 @@ void Log_Write(int level, const char* file, int line, const char* fmt, ...)
     EnterCriticalSection(&g_log_cs);
     if (g_log_handle) {
         DWORD written = 0;
-        WriteFile(g_log_handle, linebuf, (DWORD)(prefix + copy + 1), &written, NULL);
+        WriteFile(g_log_handle, linebuf, (DWORD)(total + 1), &written, NULL);
         if (level <= 1) FlushFileBuffers(g_log_handle);
     }
     LeaveCriticalSection(&g_log_cs);

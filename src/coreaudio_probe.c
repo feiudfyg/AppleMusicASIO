@@ -63,29 +63,29 @@ static void ProbeLog(const char* fmt, ...)
     if (g_log == INVALID_HANDLE_VALUE) return;
     SYSTEMTIME st;
     GetLocalTime(&st);
-    char msg[1024];
-    va_list ap;
-    va_start(ap, fmt);
-    int used = vsnprintf(msg, sizeof(msg) - 2, fmt, ap);
-    va_end(ap);
-    if (used < 0) return;
-    if (used > (int)sizeof(msg) - 2) used = (int)sizeof(msg) - 2;
-
     char line[1200];
     int n = snprintf(line, sizeof(line), "%02u:%02u:%02u.%03u [%5lu] ",
                      st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
                      (unsigned long)GetCurrentThreadId());
-    if (n < 0) n = 0;
-    if (n > (int)sizeof(line) - 2) n = (int)sizeof(line) - 2;
-    int copy = used;
-    if (copy > (int)sizeof(line) - n - 2) copy = (int)sizeof(line) - n - 2;
-    memcpy(line + n, msg, (size_t)copy);
-    line[n + copy] = '\n';
-    line[n + copy + 1] = 0;
+    if (n < 0) return;
+    if (n > (int)sizeof(line) - 3) n = (int)sizeof(line) - 3;
+
+    int room = (int)sizeof(line) - n - 2;
+    va_list ap;
+    va_start(ap, fmt);
+    int used = vsnprintf(line + n, (size_t)room, fmt, ap);
+    va_end(ap);
+    if (used < 0) used = 0;
+    if (used >= room) used = room - 1;
+
+    size_t total = (size_t)n + (size_t)used;
+    if (total + 1 >= sizeof(line)) total = sizeof(line) - 2;
+    line[total] = '\n';
+    line[total + 1] = 0;
 
     EnterCriticalSection(&g_log_cs);
     DWORD written = 0;
-    WriteFile(g_log, line, (DWORD)(n + copy + 1), &written, NULL);
+    WriteFile(g_log, line, (DWORD)(total + 1), &written, NULL);
     LeaveCriticalSection(&g_log_cs);
 }
 

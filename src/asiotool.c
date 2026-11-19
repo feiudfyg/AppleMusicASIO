@@ -37,7 +37,11 @@ int wmain(void)
     }
     if (n == 0) return 1;
 
-    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    HRESULT com_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (FAILED(com_hr) && com_hr != RPC_E_CHANGED_MODE) {
+        printf("CoInitializeEx: 0x%08lx\n", (unsigned long)com_hr);
+        return 1;
+    }
     CLSID clsid;
     HRESULT hr = CLSIDFromString(clsids[0], &clsid);
     printf("CLSIDFromString: 0x%08lx\n", (unsigned long)hr);

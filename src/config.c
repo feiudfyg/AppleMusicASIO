@@ -14,7 +14,7 @@ AmbConfig g_cfg = {
 
 static wchar_t g_ini_path[MAX_PATH] = L"";
 static FILETIME g_ini_write_time;
-static DWORD g_last_reload_check = 0;
+static ULONGLONG g_last_reload_check = 0;
 static BOOL g_ini_has_time = FALSE;
 static AmbMode g_ini_mode = AMB_MODE_AUTO;
 static AmbMode g_registry_mode = AMB_MODE_AUTO;
@@ -53,6 +53,7 @@ static BOOL ReadRegistryMode(AmbMode* out)
 
 static BOOL ReadRegistryDevice(wchar_t* out, DWORD count)
 {
+    if (!out || count == 0) return FALSE;
     HKEY key = NULL;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\AppleMusicASIO", 0,
                       KEY_READ | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) {
@@ -167,7 +168,7 @@ void Config_Load(void)
 
 BOOL Config_ReloadIfChanged(void)
 {
-    DWORD now = GetTickCount();
+    ULONGLONG now = GetTickCount64();
     if (now - g_last_reload_check < 1000) return FALSE;
     g_last_reload_check = now;
 

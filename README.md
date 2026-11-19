@@ -177,7 +177,8 @@ powershell -ExecutionPolicy Bypass -File .\release.ps1 -BuildDir bin\x64\Release
 
 The release contains `AMAudioBridgeSetup.exe`, `AMAudioBridge.dll`,
 `AMVerifierShim.dll`, `AMAudioBridge.ini`, `README.md` and `LICENSE`. The build
-directory also contains diagnostic tools that are not packaged.
+directory also contains diagnostic tools that are not packaged. Add `-Analyze`
+to run Microsoft C/C++ static analysis; first-party sources build with `/W4 /WX`.
 
 Binaries are x64, use the static C runtime (`/MT`), and depend only on standard
 Windows system DLLs. Source and release text are ASCII-only.

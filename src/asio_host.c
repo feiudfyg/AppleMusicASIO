@@ -130,12 +130,17 @@ int Asio_EnumDrivers(AsioDriverInfo* out, int max_count)
 
 BOOL Asio_FindDriver(const wchar_t* wanted, AsioDriverInfo* out)
 {
-    AsioDriverInfo list[32];
+    AsioDriverInfo* list = (AsioDriverInfo*)calloc(32, sizeof(*list));
+    if (!list) return FALSE;
     int n = Asio_EnumDrivers(list, 32);
-    if (n <= 0) return FALSE;
+    if (n <= 0) {
+        free(list);
+        return FALSE;
+    }
 
     if (!wanted || !wanted[0] || !_wcsicmp(wanted, L"auto")) {
         if (out) *out = list[0];
+        free(list);
         return TRUE;
     }
 
@@ -145,9 +150,11 @@ BOOL Asio_FindDriver(const wchar_t* wanted, AsioDriverInfo* out)
             (wcsstr(list[i].key, wanted) != NULL) ||
             (wcsstr(list[i].description, wanted) != NULL)) {
             if (out) *out = list[i];
+            free(list);
             return TRUE;
         }
     }
+    free(list);
     return FALSE;
 }
 
@@ -559,7 +566,8 @@ static LRESULT CALLBACK AsioCtlWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
 static DWORD WINAPI AsioCtlThread(void* param)
 {
     AMB_UNUSED(param);
-    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    HRESULT co_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (FAILED(co_hr) && co_hr != RPC_E_CHANGED_MODE) return 0;
 
     WNDCLASSEXW wc;
     ZeroMemory(&wc, sizeof(wc));

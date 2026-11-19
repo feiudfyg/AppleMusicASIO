@@ -518,7 +518,7 @@ static BOOL InstallClientCtx(void** vtbl, BOOL has2, BOOL has3)
     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            (LPCWSTR)vtbl, &mod)) {
-        GetModuleFileNameW(mod, path, MAX_PATH);
+        if (!GetModuleFileNameW(mod, path, MAX_PATH)) path[0] = 0;
     }
     LOGI("hooked IAudioClient vtable %p (module %ls, IAudioClient2=%d IAudioClient3=%d)",
          (void*)vtbl, path[0] ? path : L"?", has2, has3);
@@ -1238,7 +1238,11 @@ static HRESULT STDMETHODCALLTYPE Hook_Activate(IMMDevice* This, REFIID iid, DWOR
 
 BOOL Hooks_Install(void)
 {
-    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    HRESULT co_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (FAILED(co_hr) && co_hr != RPC_E_CHANGED_MODE) {
+        LOGE("COM initialization failed: 0x%08lx", (unsigned long)co_hr);
+        return FALSE;
+    }
 
     AmbMode effective = g_cfg.mode;
     if (effective == AMB_MODE_AUTO) {
