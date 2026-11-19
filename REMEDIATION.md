@@ -33,9 +33,9 @@ Rules:
 | T17 | P1 | M6 | Cap/rotate logs, write UTF-8, fail closed on path resolution, and reduce release log level. | `src/log.c`, `src/log.h`, `src/config.c`, `README.md` | T04 | DONE |
 | T18 | P1 | M8 | Add a small Apple build/package compatibility gate and a single explicit unsupported-build warning. | `src/app_hooks.c`, `src/verifier_shim.c`, `src/bridge.c` | - | DONE |
 | T19 | P2 | C3 remainder | Split elevated machine setup from per-user settings if the shell-token check is insufficient. | `src/setup.c`, `src/setup_common.c` | T08 | DONE |
-| T20 | P2 | L1 | Remove dead code, legacy injectors/COM forwarders, tracked release binaries and duplicate GUID definitions. | `src/`, `tools/`, `release/`, `.gitignore` | - | PENDING |
-| T21 | P2 | L2 | Add `/W4 /WX` and static analysis, then fix warnings; add a minimal test target for format/ring/config. | `build.ps1`, `tests/` | T01-T18 | ACTIVE |
-| T22 | P2 | L3 | Make the installer DPI/resize-aware and move device probing off the UI thread. | `src/setup.c` | - | PENDING |
+| T20 | P2 | L1 | Remove dead code, legacy injectors/COM forwarders, tracked release binaries and duplicate GUID definitions. | `src/`, `tools/`, `release/`, `.gitignore` | - | DONE |
+| T21 | P2 | L2 | Add `/W4 /WX` and static analysis, then fix warnings; add a minimal test target for format/ring/config. | `build.ps1`, `tests/` | T01-T18 | DONE |
+| T22 | P2 | L3 | Make the installer DPI/resize-aware and move device probing off the UI thread. | `src/setup.c` | - | DONE |
 | T23 | P2 | docs | Reconcile README with actual modes/device precedence, ASIO hold behavior, INI ACL, WASAPI format limits, and package/version constraints. | `README.md` | T09-T18 | DONE |
 
 ## Verification log
@@ -48,3 +48,6 @@ Rules:
 | 2026-11-17 | T18, T21 | `build.ps1` remediation5 | Added export-set compatibility gate, ASIO message pump/setup probe, and `AMUnitTests.exe`; unit tests passed. |
 | 2026-11-17 | T12, T13, T15, T21 | `build.ps1` remediation6-8 | ASIO idle/rate/reset handling, capture validation, release hash cross-check, and `/W4` build verified. |
 | 2026-11-17 | T08, T14, 8.x | `build.ps1` remediation9 | Capture stop/ring ordering, `IAudioClock2`, format/volume contracts, installer state reporting, and unit tests verified at commit `889ad68`. |
+| 2026-11-19 | T22 | `build.ps1` remediation10 | Per-monitor DPI layout and background device enumeration verified at commit `800881f`. |
+| 2026-11-19 | T20 | `build.ps1` cleanup1-3 | Legacy injection paths, tracked release binaries and dead ASIO/capture branches removed; GUID definitions now use `DEFINE_GUID`; commit `e0408eb`. |
+| 2026-11-19 | T21 | `build.ps1` warnings8, `-Analyze` analyze13 | First-party `/W4 /WX` clean, Microsoft static analysis clean, unit tests pass, CI workflow added; commit `6c4f2c5`. Runtime hardware testing remains pending. |
