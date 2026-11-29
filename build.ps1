@@ -114,8 +114,8 @@ Build-Target 'verifiershim' @('src\verifier_shim.c') ('/DLL /OUT:' + (Join-Path 
 Build-Target 'setup' @('src\setup.c', 'src\setup_common.c', 'src\verifier_install.c', 'src\format.c', 'src\guids.c') ('/SUBSYSTEM:WINDOWS /OUT:' + (Join-Path $out 'AMAudioBridgeSetup.exe') +
     ' user32.lib gdi32.lib shell32.lib advapi32.lib bcrypt.lib ole32.lib uuid.lib propsys.lib /LTCG') @('/O1', '/GL')
 
-Build-Target 'unit' @('tests\unit.c', 'src\format.c', 'src\ring.c') ('/OUT:' + (Join-Path $out 'AMUnitTests.exe') +
-    ' ole32.lib uuid.lib') @('/O1')
+Build-Target 'unit' @('tests\unit.c', 'src\format.c', 'src\ring.c', 'src\config.c', 'src\log.c') ('/OUT:' + (Join-Path $out 'AMUnitTests.exe') +
+    ' ole32.lib uuid.lib advapi32.lib') @('/O1')
 
 Copy-Item (Join-Path $root 'AMAudioBridge.ini') (Join-Path $out 'AMAudioBridge.ini') -Force
 

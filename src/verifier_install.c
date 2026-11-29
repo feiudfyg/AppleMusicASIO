@@ -189,6 +189,30 @@ cleanup:
     return ok;
 }
 
+BOOL Verifier_ProtectPath(const wchar_t* path, BOOL directory)
+{
+    return path && SetProtectedAcl(path, directory);
+}
+
+BOOL Verifier_HashFile(const wchar_t* path, wchar_t* hex, DWORD hexCount)
+{
+    return path && hex && hexCount >= 65 && HashFile(path, hex, hexCount);
+}
+
+BOOL Verifier_EnsureMachineDir(wchar_t* message, size_t count)
+{
+    wchar_t dir[MAX_PATH];
+    if (!Verifier_GetMachineDir(dir, MAX_PATH)) {
+        SetMessage(message, count, L"Could not resolve Program Files");
+        return FALSE;
+    }
+    if (!EnsureDirectory(dir) || !SetProtectedAcl(dir, TRUE)) {
+        SetMessage(message, count, L"Could not protect the machine installation folder");
+        return FALSE;
+    }
+    return TRUE;
+}
+
 BOOL Verifier_CheckRelease(const wchar_t* sourceDir, wchar_t* message, size_t count)
 {
     wchar_t bridge[MAX_PATH];
@@ -334,6 +358,19 @@ static BOOL IfeoKeyName(const wchar_t* exe, wchar_t* out, DWORD count)
     return _snwprintf_s(out, count, _TRUNCATE, L"%ls%ls", IFEO_ROOT, exe) >= 0;
 }
 
+static BOOL IsOurVerifierName(const wchar_t* value)
+{
+    if (!value || !value[0]) return FALSE;
+    if (_wcsicmp(value, SHIM_NAME) == 0) return TRUE;
+    wchar_t system32[MAX_PATH];
+    wchar_t full[MAX_PATH];
+    if (!GetSystemDirectoryW(system32, MAX_PATH) ||
+        !JoinPath(full, MAX_PATH, system32, SHIM_NAME)) {
+        return FALSE;
+    }
+    return _wcsicmp(value, full) == 0;
+}
+
 static BOOL StateKeyName(const wchar_t* exe, wchar_t* out, DWORD count)
 {
     return _snwprintf_s(out, count, _TRUNCATE, L"%ls\\Ifeo\\%ls", MACHINE_KEY, exe) >= 0;
@@ -385,7 +422,7 @@ static BOOL BackupTarget(const wchar_t* exe, HKEY machine, BOOL legacy,
         SetMessage(message, count, L"Could not read VerifierDlls");
         goto fail;
     }
-    if (hadVerifier && verifier[0] && _wcsicmp(verifier, SHIM_NAME) != 0) {
+    if (hadVerifier && verifier[0] && !IsOurVerifierName(verifier)) {
         SetMessage(message, count, L"Another VerifierDlls value is already installed");
         goto fail;
     }
@@ -401,7 +438,7 @@ static BOOL BackupTarget(const wchar_t* exe, HKEY machine, BOOL legacy,
         goto fail;
     }
 
-    if (hadVerifier && !_wcsicmp(verifier, SHIM_NAME)) {
+    if (hadVerifier && IsOurVerifierName(verifier)) {
         hadVerifier = FALSE;
         verifier[0] = 0;
     }
@@ -535,7 +572,10 @@ static BOOL EnsureSystemLink(const wchar_t* link, const wchar_t* target,
         }
         if (recoverable) {
             if (!DeleteFileW(link)) {
-                SetError(message, count, L"Could not replace the old System32 link", GetLastError());
+                DWORD error = GetLastError();
+                MoveFileExW(link, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+                WriteDwordValue(machine, L"PendingLinkDelete", 1);
+                SetError(message, count, L"Old System32 link is pending deletion; reboot and retry", error);
                 return FALSE;
             }
         } else {
@@ -582,7 +622,7 @@ BOOL Verifier_IsInstalled(void)
         wchar_t verifier[1024] = L"";
         ReadStringValue(ifeo, L"VerifierDlls", verifier, 1024, NULL, NULL);
         RegCloseKey(ifeo);
-        if (_wcsicmp(verifier, SHIM_NAME) != 0) return FALSE;
+        if (!IsOurVerifierName(verifier)) return FALSE;
     }
     return TRUE;
 }
@@ -710,7 +750,7 @@ static BOOL RestoreTarget(const wchar_t* exe, HKEY machine, wchar_t* message, si
 
     wchar_t verifier[1024] = L"";
     ReadStringValue(ifeo, L"VerifierDlls", verifier, 1024, NULL, NULL);
-    if (_wcsicmp(verifier, SHIM_NAME) != 0) {
+    if (!IsOurVerifierName(verifier)) {
         RegCloseKey(state);
         RegCloseKey(ifeo);
         SetMessage(message, count, L"VerifierDlls no longer points to this shim; refusing to change it");
@@ -762,7 +802,7 @@ static BOOL RemoveLegacyTarget(const wchar_t* exe, HKEY machine,
 
     wchar_t verifier[1024] = L"";
     ReadStringValue(ifeo, L"VerifierDlls", verifier, 1024, NULL, NULL);
-    if (_wcsicmp(verifier, SHIM_NAME) != 0) {
+    if (!IsOurVerifierName(verifier)) {
         RegCloseKey(ifeo);
         return TRUE;
     }
@@ -833,7 +873,7 @@ BOOL Verifier_Uninstall(wchar_t* message, size_t count)
         wchar_t verifier[1024] = L"";
         ReadStringValue(ifeo, L"VerifierDlls", verifier, 1024, NULL, NULL);
         RegCloseKey(ifeo);
-        if (_wcsicmp(verifier, SHIM_NAME) != 0) {
+        if (!IsOurVerifierName(verifier)) {
             RegCloseKey(machine);
             SetMessage(message, count, L"VerifierDlls no longer points to this shim; refusing to uninstall");
             return FALSE;
@@ -853,12 +893,11 @@ BOOL Verifier_Uninstall(wchar_t* message, size_t count)
         }
     }
 
+    BOOL link_pending = FALSE;
     if (link[0] && GetFileAttributesW(link) != INVALID_FILE_ATTRIBUTES) {
-        wchar_t actual[65];
-        if (HashFile(link, actual, 65) && _wcsicmp(actual, expectedHash) == 0) {
-            if (!DeleteFileW(link)) {
-                MoveFileExW(link, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
-            }
+        if (!DeleteFileW(link)) {
+            MoveFileExW(link, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+            link_pending = GetFileAttributesW(link) != INVALID_FILE_ATTRIBUTES;
         }
     }
     if (target[0] && GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES) {
@@ -870,6 +909,14 @@ BOOL Verifier_Uninstall(wchar_t* message, size_t count)
         }
     }
     if (dir[0]) RemoveDirectoryW(dir);
+
+    if (link_pending) {
+        WriteDwordValue(machine, L"PendingLinkDelete", 1);
+        SetMessage(message, count,
+                   L"Verifier shim uninstall is pending a reboot because System32 is locked");
+        RegCloseKey(machine);
+        return TRUE;
+    }
 
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, MACHINE_KEY);
     RegCloseKey(machine);

@@ -29,6 +29,7 @@ typedef struct AsioState {
     AsioConsumer consumer;
     uint8_t* scratch;
     size_t scratch_bytes;
+    AsioFormatInfo last_format;
 } AsioState;
 
 static AsioState g_asio;
@@ -52,17 +53,23 @@ static void ClearConsumerAndScratch(void)
     ReleaseSRWLockExclusive(&g_consumer_lock);
 }
 
+typedef struct CtlCallCtx {
+    HRESULT (*fn)(void*);
+    void* arg;
+    HRESULT result;
+    HANDLE done;
+} CtlCallCtx;
+
 static CRITICAL_SECTION g_ctl_call_cs;
 static HANDLE g_ctl_cmd_event = NULL;
-static HANDLE g_ctl_done_event = NULL;
 static HANDLE g_ctl_ready_event = NULL;
 static HANDLE g_ctl_thread = NULL;
 static HWND g_ctl_window = NULL;
-static HRESULT (*g_ctl_fn)(void*) = NULL;
-static void* g_ctl_arg = NULL;
-static HRESULT g_ctl_result = E_FAIL;
+static CtlCallCtx* volatile g_ctl_ctx = NULL;
 static volatile LONG g_ctl_quit = 0;
+static volatile LONG g_ctl_hung = 0;
 static INIT_ONCE g_ctl_once = INIT_ONCE_STATIC_INIT;
+#define AMB_ASIO_CTL_TIMEOUT_MS 10000
 
 static void Asio_BufferSwitch(long index, ASIOBool direct);
 static void Asio_SampleRateChanged(ASIOSampleRate rate);
@@ -555,11 +562,61 @@ static HRESULT CloseIfIdleTask(void* param)
     return CloseAllTask(NULL);
 }
 
+static HRESULT RebuildStreamTask(void* param)
+{
+    AMB_UNUSED(param);
+    if (!g_asio.asio || !g_asio.have_buffers) return S_OK;
+
+    AsioConsumer saved;
+    ZeroMemory(&saved, sizeof(saved));
+    AcquireSRWLockShared(&g_consumer_lock);
+    saved = g_asio.consumer;
+    ReleaseSRWLockShared(&g_consumer_lock);
+
+    BOOL was_running = g_asio.running != 0;
+    double rate = g_asio.rate;
+    long channels = g_asio.channels;
+    InterlockedExchange(&g_asio.running, 0);
+    ZeroAsioOutputs();
+    IASIO_CALLO(g_asio.asio, stop);
+    IASIO_CALLO(g_asio.asio, disposeBuffers);
+    g_asio.have_buffers = 0;
+    ClearConsumerAndScratch();
+
+    OpenArgs args;
+    ZeroMemory(&args, sizeof(args));
+    args.rate = rate;
+    args.channels = (int)channels;
+    args.out = NULL;
+    HRESULT hr = OpenStreamTask(&args);
+    if (SUCCEEDED(hr) && saved.ring) {
+        hr = SetConsumerTask(&saved);
+        if (SUCCEEDED(hr) && was_running) hr = StartTask(NULL);
+    }
+    if (FAILED(hr)) {
+        g_asio.rate_changed = 1;
+        LOGE("ASIO: stream rebuild failed (hr=0x%08lx); waiting for the next open",
+             (unsigned long)hr);
+    } else {
+        LOGI("ASIO: stream rebuilt at %.0f Hz", g_asio.rate);
+    }
+    return hr;
+}
+
+static void RequestRebuild(void)
+{
+    if (g_ctl_window) PostMessageW(g_ctl_window, WM_APP + 1, 0, 0);
+}
+
 static LRESULT CALLBACK AsioCtlWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     AMB_UNUSED(hwnd);
     AMB_UNUSED(wp);
     AMB_UNUSED(lp);
+    if (msg == WM_APP + 1) {
+        RebuildStreamTask(NULL);
+        return 0;
+    }
     return DefWindowProcW(hwnd, msg, 0, 0);
 }
 
@@ -567,7 +624,7 @@ static DWORD WINAPI AsioCtlThread(void* param)
 {
     AMB_UNUSED(param);
     HRESULT co_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-    if (FAILED(co_hr) && co_hr != RPC_E_CHANGED_MODE) return 0;
+    if (FAILED(co_hr)) return 0;
 
     WNDCLASSEXW wc;
     ZeroMemory(&wc, sizeof(wc));
@@ -599,9 +656,14 @@ static DWORD WINAPI AsioCtlThread(void* param)
         }
         if (wait != WAIT_OBJECT_0) break;
         if (g_ctl_quit) break;
-        HRESULT hr = g_ctl_fn ? g_ctl_fn(g_ctl_arg) : E_FAIL;
-        g_ctl_result = hr;
-        SetEvent(g_ctl_done_event);
+        CtlCallCtx* ctx = (CtlCallCtx*)InterlockedCompareExchangePointer(
+            (PVOID volatile*)&g_ctl_ctx, NULL, NULL);
+        HRESULT hr = ctx && ctx->fn ? ctx->fn(ctx->arg) : E_FAIL;
+        if (ctx) {
+            ctx->result = hr;
+            InterlockedExchangePointer((PVOID volatile*)&g_ctl_ctx, NULL);
+            SetEvent(ctx->done);
+        }
     }
 
     if (g_ctl_window) DestroyWindow(g_ctl_window);
@@ -617,33 +679,79 @@ static BOOL CALLBACK InitControlOnce(PINIT_ONCE once, PVOID param, PVOID* ctx)
 
     InitializeCriticalSection(&g_ctl_call_cs);
     g_ctl_cmd_event = CreateEventW(NULL, FALSE, FALSE, NULL);
-    g_ctl_done_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     g_ctl_ready_event = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (!g_ctl_cmd_event || !g_ctl_done_event || !g_ctl_ready_event) return FALSE;
+    if (!g_ctl_cmd_event || !g_ctl_ready_event) return FALSE;
 
     g_ctl_thread = CreateThread(NULL, 0, AsioCtlThread, NULL, 0, NULL);
     if (!g_ctl_thread) return FALSE;
 
-    WaitForSingleObject(g_ctl_ready_event, 5000);
+    if (WaitForSingleObject(g_ctl_ready_event, 5000) != WAIT_OBJECT_0) {
+        CloseHandle(g_ctl_thread);
+        g_ctl_thread = NULL;
+        return FALSE;
+    }
     return TRUE;
 }
 
-static HRESULT CtlCall(HRESULT (*fn)(void*), void* arg)
+static HRESULT CtlCall(HRESULT (*fn)(void*), const void* arg, size_t arg_size)
 {
+    if (InterlockedCompareExchange(&g_ctl_hung, 0, 0)) return E_FAIL;
     if (!InitOnceExecuteOnce(&g_ctl_once, InitControlOnce, NULL, NULL)) return E_FAIL;
     if (!g_ctl_thread) return E_FAIL;
 
+    CtlCallCtx* ctx = (CtlCallCtx*)calloc(1, sizeof(*ctx));
+    if (!ctx) return E_OUTOFMEMORY;
+    ctx->fn = fn;
+    ctx->done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!ctx->done) {
+        free(ctx);
+        return E_FAIL;
+    }
+    if (arg && arg_size) {
+        ctx->arg = malloc(arg_size);
+        if (!ctx->arg) {
+            CloseHandle(ctx->done);
+            free(ctx);
+            return E_OUTOFMEMORY;
+        }
+        memcpy(ctx->arg, arg, arg_size);
+    }
+
     EnterCriticalSection(&g_ctl_call_cs);
-    g_ctl_fn = fn;
-    g_ctl_arg = arg;
-    ResetEvent(g_ctl_done_event);
+    if (InterlockedCompareExchange(&g_ctl_hung, 0, 0)) {
+        LeaveCriticalSection(&g_ctl_call_cs);
+        if (ctx->arg) free(ctx->arg);
+        CloseHandle(ctx->done);
+        free(ctx);
+        return E_FAIL;
+    }
+    InterlockedExchangePointer((PVOID volatile*)&g_ctl_ctx, ctx);
     SetEvent(g_ctl_cmd_event);
-    WaitForSingleObject(g_ctl_done_event, INFINITE);
-    HRESULT hr = g_ctl_result;
-    g_ctl_fn = NULL;
-    g_ctl_arg = NULL;
+    DWORD wait = WaitForSingleObject(ctx->done, AMB_ASIO_CTL_TIMEOUT_MS);
+    if (wait == WAIT_OBJECT_0) {
+        HRESULT hr = ctx->result;
+        InterlockedExchangePointer((PVOID volatile*)&g_ctl_ctx, NULL);
+        LeaveCriticalSection(&g_ctl_call_cs);
+        if (ctx->arg) free(ctx->arg);
+        CloseHandle(ctx->done);
+        free(ctx);
+        return hr;
+    }
+
+    if (WaitForSingleObject(ctx->done, 0) == WAIT_OBJECT_0) {
+        HRESULT hr = ctx->result;
+        InterlockedExchangePointer((PVOID volatile*)&g_ctl_ctx, NULL);
+        LeaveCriticalSection(&g_ctl_call_cs);
+        if (ctx->arg) free(ctx->arg);
+        CloseHandle(ctx->done);
+        free(ctx);
+        return hr;
+    }
+
+    InterlockedExchange(&g_ctl_hung, 1);
+    LOGE("ASIO: control call timed out; ASIO backend disabled for this process");
     LeaveCriticalSection(&g_ctl_call_cs);
-    return hr;
+    return E_FAIL;
 }
 
 HRESULT AsioHost_OpenStream(double rate, int channels, int buffer_frames, AsioFormatInfo* out)
@@ -653,9 +761,10 @@ HRESULT AsioHost_OpenStream(double rate, int channels, int buffer_frames, AsioFo
     args.rate = rate;
     args.channels = channels;
     args.buffer_frames = buffer_frames;
-    args.out = out;
+    args.out = &g_asio.last_format;
     if (out) ZeroMemory(out, sizeof(*out));
-    HRESULT hr = CtlCall(OpenStreamTask, &args);
+    HRESULT hr = CtlCall(OpenStreamTask, &args, sizeof(args));
+    if (SUCCEEDED(hr) && out) *out = g_asio.last_format;
     if (FAILED(hr)) LOGE("ASIO: open stream failed (hr=0x%08lx)", (unsigned long)hr);
     return hr;
 }
@@ -663,42 +772,42 @@ HRESULT AsioHost_OpenStream(double rate, int channels, int buffer_frames, AsioFo
 void AsioHost_SetConsumer(const AsioConsumer* consumer)
 {
     if (!consumer) return;
-    CtlCall(SetConsumerTask, (void*)consumer);
+    CtlCall(SetConsumerTask, consumer, sizeof(*consumer));
 }
 
 HRESULT AsioHost_Start(void)
 {
-    return CtlCall(StartTask, NULL);
+    return CtlCall(StartTask, NULL, 0);
 }
 
 void AsioHost_Stop(void)
 {
-    CtlCall(StopTask, NULL);
+    CtlCall(StopTask, NULL, 0);
 }
 
 void AsioHost_SilenceOutputs(void)
 {
-    CtlCall(SilenceTask, NULL);
+    CtlCall(SilenceTask, NULL, 0);
 }
 
 void AsioHost_DetachConsumer(AmbRing* ring)
 {
-    if (ring) CtlCall(DetachTask, ring);
+    if (ring) CtlCall(DetachTask, &ring, sizeof(ring));
 }
 
 void AsioHost_CloseStream(void)
 {
-    CtlCall(CloseStreamTask, NULL);
+    CtlCall(CloseStreamTask, NULL, 0);
 }
 
 void AsioHost_Close(void)
 {
-    CtlCall(CloseAllTask, NULL);
+    CtlCall(CloseAllTask, NULL, 0);
 }
 
 void AsioHost_CloseIfIdle(void)
 {
-    CtlCall(CloseIfIdleTask, NULL);
+    CtlCall(CloseIfIdleTask, NULL, 0);
 }
 
 void AsioHost_GetStats(LONG64* frames, LONG* underruns)
@@ -883,7 +992,8 @@ static void Asio_SampleRateChanged(ASIOSampleRate rate)
 {
     if (rate > 0.0) g_asio.rate = rate;
     g_asio.rate_changed = 1;
-    LOGW("ASIO: driver changed sample rate to %.0f Hz; stream must be rebuilt", rate);
+    LOGW("ASIO: driver changed sample rate to %.0f Hz; scheduling rebuild", rate);
+    RequestRebuild();
 }
 
 static long Asio_Message(long selector, long value, void* message, double* opt)
@@ -908,7 +1018,8 @@ static long Asio_Message(long selector, long value, void* message, double* opt)
     case kAsioResetRequest:
     case kAsioResyncRequest:
         g_asio.rate_changed = 1;
-        LOGW("ASIO: driver requested a stream reset/resync");
+        LOGW("ASIO: driver requested a stream reset/resync; scheduling rebuild");
+        RequestRebuild();
         return 1;
     default:
         return 0;

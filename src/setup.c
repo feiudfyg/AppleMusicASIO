@@ -54,6 +54,7 @@ static OutputChoice g_choices[MAX_DEVICES];
 static int g_choice_count;
 static ScanResult g_scan_result;
 static volatile LONG g_scan_running;
+static volatile LONG g_scan_shutdown;
 static HANDLE g_scan_thread;
 static UINT g_dpi = 96;
 static LayoutItem g_layout[MAX_LAYOUT];
@@ -435,7 +436,9 @@ static DWORD WINAPI ScanThreadProc(void* param)
         free(list);
     }
     if (SUCCEEDED(co_hr)) CoUninitialize();
-    PostMessageW(hwnd, WM_APP_SCAN_DONE, 0, 0);
+    if (!InterlockedCompareExchange(&g_scan_shutdown, 0, 0) && IsWindow(hwnd)) {
+        PostMessageW(hwnd, WM_APP_SCAN_DONE, 0, 0);
+    }
     return 0;
 }
 
@@ -462,6 +465,16 @@ static void StartDeviceScan(HWND hwnd)
     if (!g_scan_thread) {
         InterlockedExchange(&g_scan_running, 0);
         RefreshStatus();
+    }
+}
+
+static void StopDeviceScan(void)
+{
+    InterlockedExchange(&g_scan_shutdown, 1);
+    if (g_scan_thread) {
+        WaitForSingleObject(g_scan_thread, 5000);
+        CloseHandle(g_scan_thread);
+        g_scan_thread = NULL;
     }
 }
 
@@ -745,13 +758,11 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         break;
     case WM_CLOSE:
+        StopDeviceScan();
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
-        if (g_scan_thread) {
-            CloseHandle(g_scan_thread);
-            g_scan_thread = NULL;
-        }
+        StopDeviceScan();
         if (g_font) DeleteObject(g_font);
         PostQuitMessage(0);
         return 0;

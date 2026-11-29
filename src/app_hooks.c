@@ -156,6 +156,7 @@ static CaptureEntry g_capture_entries[AMB_MAX_CAPTURE_CONVERTERS];
 static UnitTap g_unit_taps[16];
 static QueueInfo g_queues[AMB_MAX_QUEUES];
 static ConverterInfo g_converters[AMB_MAX_CONVERTERS];
+static ConverterInfo* volatile g_converter_cache = NULL;
 static void* volatile g_capture_unit = NULL;
 static void* volatile g_capture_decoder = NULL;
 static volatile LONG g_decoder_capture_active = 0;
@@ -198,6 +199,7 @@ static void TrackConverter(void* converter, const AudioStreamBasicDescription* s
             g_converters[i].converter = converter;
             g_converters[i].src = *src;
             g_converters[i].dst = *dst;
+            InterlockedExchangePointer((PVOID volatile*)&g_converter_cache, &g_converters[i]);
             break;
         }
     }
@@ -243,11 +245,18 @@ static void NoteConverterCall(void* converter, int kind, uint32_t bytes)
 static BOOL LookupConverterDst(void* converter, AudioStreamBasicDescription* dst)
 {
     if (!converter || !dst) return FALSE;
+    ConverterInfo* cached = (ConverterInfo*)InterlockedCompareExchangePointer(
+        (PVOID volatile*)&g_converter_cache, NULL, NULL);
+    if (cached && cached->used && cached->converter == converter) {
+        *dst = cached->dst;
+        return TRUE;
+    }
     BOOL found = FALSE;
     AcquireSRWLockShared(&g_converter_lock);
     for (int i = 0; i < AMB_MAX_CONVERTERS; ++i) {
         if (g_converters[i].used && g_converters[i].converter == converter) {
             *dst = g_converters[i].dst;
+            InterlockedExchangePointer((PVOID volatile*)&g_converter_cache, &g_converters[i]);
             found = TRUE;
             break;
         }
@@ -262,6 +271,11 @@ static void RemoveConverterInfo(void* converter)
     for (int i = 0; i < AMB_MAX_CONVERTERS; ++i) {
         if (g_converters[i].used && g_converters[i].converter == converter) {
             g_converters[i].used = FALSE;
+            ConverterInfo* cached = (ConverterInfo*)InterlockedCompareExchangePointer(
+                (PVOID volatile*)&g_converter_cache, NULL, NULL);
+            if (cached == &g_converters[i]) {
+                InterlockedExchangePointer((PVOID volatile*)&g_converter_cache, NULL);
+            }
             break;
         }
     }
@@ -335,6 +349,12 @@ void AppHooks_ResetCapture(void)
     g_capture_unit = NULL;
     g_capture_rate_error = 1e9;
     ReleaseSRWLockExclusive(&g_unit_tap_lock);
+}
+
+void AppHooks_DeactivateTaps(void)
+{
+    InterlockedExchangePointer((PVOID volatile*)&g_active_tap, NULL);
+    InterlockedExchange(&g_tap_active, 0);
 }
 
 static BOOL IsFloatLpcm(const AudioStreamBasicDescription* fmt)
@@ -675,7 +695,6 @@ typedef struct TapCtx {
 } TapCtx;
 
 static TapCtx* volatile g_tap_ctxs[16];
-static volatile LONG g_tap_ctx_count;
 static volatile LONG g_tap_total_calls;
 
 static OSStatus AudioQueueTapCallback(void* client, void* tap, uint32_t frames, void* timestamp,
@@ -785,9 +804,20 @@ static void MaybeCreateProcessingTap(void* queue, const AudioStreamBasicDescript
         g_have_capture_format = TRUE;
         g_unit_format_set = TRUE;
         ReleaseSRWLockExclusive(&g_capture_lock);
-        LONG slot = InterlockedIncrement(&g_tap_ctx_count) - 1;
-        if (slot >= 0 && slot < (LONG)(sizeof(g_tap_ctxs) / sizeof(g_tap_ctxs[0]))) {
-            InterlockedExchangePointer((PVOID volatile*)&g_tap_ctxs[slot], ctx);
+        BOOL stored = FALSE;
+        for (size_t i = 0; i < sizeof(g_tap_ctxs) / sizeof(g_tap_ctxs[0]); ++i) {
+            if (InterlockedCompareExchangePointer(
+                    (PVOID volatile*)&g_tap_ctxs[i], NULL, NULL) == NULL) {
+                PVOID prior = InterlockedCompareExchangePointer(
+                    (PVOID volatile*)&g_tap_ctxs[i], ctx, NULL);
+                if (prior == NULL) {
+                    stored = TRUE;
+                    break;
+                }
+            }
+        }
+        if (!stored) {
+            LOGW("AQ processing tap context table full; queue=%p", queue);
         }
         InterlockedExchange(&g_tap_active, 1);
         InterlockedExchangePointer((PVOID volatile*)&g_capture_decoder, NULL);
@@ -801,6 +831,19 @@ static void MaybeCreateProcessingTap(void* queue, const AudioStreamBasicDescript
                  (long)attempt, queue, (long)status);
         }
         HeapFree(GetProcessHeap(), 0, ctx);
+    }
+}
+
+static void ReleaseTapContexts(void* queue)
+{
+    for (size_t i = 0; i < sizeof(g_tap_ctxs) / sizeof(g_tap_ctxs[0]); ++i) {
+        TapCtx* ctx = (TapCtx*)InterlockedCompareExchangePointer(
+            (PVOID volatile*)&g_tap_ctxs[i], NULL, NULL);
+        if (ctx && ctx->queue == queue &&
+            InterlockedCompareExchangePointer((PVOID volatile*)&g_tap_ctxs[i], NULL, ctx) == ctx) {
+            InterlockedCompareExchangePointer((PVOID volatile*)&g_active_tap, NULL, ctx);
+            HeapFree(GetProcessHeap(), 0, ctx);
+        }
     }
 }
 
@@ -823,6 +866,7 @@ static OSStatus Hook_AudioQueueStop(void* queue, uint32_t immediate)
         Hooks_StopNormalStream();
     }
     OSStatus result = g_queue_stop ? g_queue_stop(queue, immediate) : -1;
+    ReleaseTapContexts(queue);
     LOGI("AudioQueueStop: exit queue=%p result=%ld immediate=%lu active_tap_queue=%p tid=%lu",
          queue, (long)result, (unsigned long)immediate, tap_queue, (unsigned long)tid);
     return result;
@@ -839,8 +883,7 @@ static DWORD WINAPI CaptureSwitchThread(void* parameter)
 static OSStatus Hook_AudioQueueStart(void* queue, const void* start_time)
 {
     TapCtx* tap_ctx = NULL;
-    LONG count = InterlockedCompareExchange(&g_tap_ctx_count, 0, 0);
-    for (LONG i = 0; i < count && i < (LONG)(sizeof(g_tap_ctxs) / sizeof(g_tap_ctxs[0])); ++i) {
+    for (size_t i = 0; i < sizeof(g_tap_ctxs) / sizeof(g_tap_ctxs[0]); ++i) {
         TapCtx* ctx = (TapCtx*)InterlockedCompareExchangePointer(
             (PVOID volatile*)&g_tap_ctxs[i], NULL, NULL);
         if (ctx && ctx->queue == queue) {

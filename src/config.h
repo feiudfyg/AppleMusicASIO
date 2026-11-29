@@ -13,8 +13,11 @@ typedef struct AmbConfig {
     wchar_t wasapi_device[512];
 } AmbConfig;
 
-extern AmbConfig g_cfg;
+const AmbConfig* Config_Current(void);
+#define g_cfg (*Config_Current())
 
 void Config_Load(void);
+void Config_ApplySelection(AmbConfig* cfg, AmbMode ini_mode, BOOL has_registry_mode,
+                           AmbMode registry_mode, const wchar_t* registry_device);
 BOOL Config_ReloadIfChanged(void);
 const char* Config_ModeName(AmbMode mode);

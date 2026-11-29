@@ -5,6 +5,7 @@
 #include "ring.h"
 
 typedef struct Stream Stream;
+typedef struct AmbStaging AmbStaging;
 
 typedef struct RealClientFns {
     HRESULT (STDMETHODCALLTYPE* Initialize)(IAudioClient*, AUDCLNT_SHAREMODE, DWORD,
@@ -41,7 +42,7 @@ struct Stream {
     RealClientFns real_fns;
     BOOL has_real_fns;
     AmbRing ring;
-    uint8_t* staging;
+    AmbStaging* staging;
     uint32_t app_period_frames;
 
     HANDLE app_event;
@@ -54,6 +55,7 @@ struct Stream {
     BOOL sink_started;
     BOOL suspended;
     BOOL bitperfect;
+    BOOL sink_error;
     int mode;
     AmbAudioFormat capture_fmt;
     volatile LONG64 capture_frames;
@@ -83,8 +85,12 @@ BOOL Stream_ResumeCapture(Stream* s, const AmbAudioFormat* app_fmt,
                           const AmbAudioFormat* capture_fmt);
 void Stream_SuspendCapture(Stream* s);
 void Stream_SuspendFake(Stream* s);
+HRESULT Stream_Start(Stream* s);
+HRESULT Stream_Stop(Stream* s);
+HRESULT Stream_Reset(Stream* s);
 void Stream_ScheduleClose(Stream* s, DWORD delay_ms);
 BOOL Stream_EnsureCaptureSink(Stream* s);
+BOOL Stream_IsFake(Stream* s);
 BOOL Stream_WriteCapture(Stream* s, const void* data, uint32_t frames);
 void Stream_Signal(Stream* s);
 LONG64 Stream_GetAppFramesPlayed(Stream* s);

@@ -60,6 +60,7 @@ static void** g_enum_vtbl = NULL;
 static volatile LONG g_mode = AMB_MODE_AUTO;
 static Stream* volatile g_capture_stream = NULL;
 static SRWLOCK g_capture_stream_lock = SRWLOCK_INIT;
+static SRWLOCK g_capture_switch_lock = SRWLOCK_INIT;
 static Stream* volatile g_active_stream = NULL;
 static SRWLOCK g_active_stream_lock = SRWLOCK_INIT;
 
@@ -275,13 +276,13 @@ static void ClearActiveStream(Stream* s)
     if (old) Stream_Release(old);
 }
 
-BOOL Hooks_SwitchToCapture(void)
+static BOOL SwitchToCaptureLocked(void)
 {
-    if (!AppHooks_CaptureSupported()) return FALSE;
     Stream* s = GetActiveStream();
     if (!s) return FALSE;
 
     AmbAudioFormat app_fmt;
+    AmbAudioFormat current_capture = {0};
     int previous_mode;
     RealClientFns previous_fns;
     BOOL had_fns;
@@ -289,6 +290,7 @@ BOOL Hooks_SwitchToCapture(void)
     BOOL already = s->capture;
     BOOL suspended = s->suspended;
     app_fmt = s->app_fmt;
+    current_capture = s->capture_fmt;
     previous_mode = s->mode;
     previous_fns = s->real_fns;
     had_fns = s->has_real_fns;
@@ -308,23 +310,27 @@ BOOL Hooks_SwitchToCapture(void)
         Stream_Release(s);
         return FALSE;
     }
-    uint32_t capture_rate = AppHooks_GetSourceRate();
-    if (!capture_rate) capture_rate = (uint32_t)(capture_fmt.rate + 0.5);
+    uint32_t capture_rate = (uint32_t)(capture_fmt.rate + 0.5);
     if (!capture_rate) {
         Stream_Release(s);
         return FALSE;
     }
-    if (capture_fmt.rate != capture_rate) {
-        LOGI("capture: using source rate %lu Hz instead of %lu Hz",
-             (unsigned long)capture_rate, (unsigned long)capture_fmt.rate);
-        capture_fmt.rate = capture_rate;
+    uint32_t source_rate = AppHooks_GetSourceRate();
+    if (source_rate && source_rate != capture_rate) {
+        LOGW("capture: tap rate %lu Hz differs from source estimate %lu Hz; using tap rate",
+             (unsigned long)capture_rate, (unsigned long)source_rate);
     }
 
     if (already && !suspended) {
-        SetCaptureStream(s);
-        BOOL ready = s->sink != NULL;
-        Stream_Release(s);
-        return ready;
+        if (Format_Equal(&current_capture, &capture_fmt)) {
+            SetCaptureStream(s);
+            BOOL ready = s->sink != NULL;
+            Stream_Release(s);
+            return ready;
+        }
+        LOGI("capture: source format changed %.0f -> %.0f Hz; reinitializing",
+             (double)current_capture.rate, (double)capture_fmt.rate);
+        AppHooks_DeactivateTaps();
     }
 
     if (already && Stream_ResumeCapture(s, &app_fmt, &capture_fmt)) {
@@ -358,6 +364,15 @@ BOOL Hooks_SwitchToCapture(void)
         }
     }
     Stream_Release(s);
+    return ok;
+}
+
+BOOL Hooks_SwitchToCapture(void)
+{
+    if (!AppHooks_CaptureSupported()) return FALSE;
+    AcquireSRWLockExclusive(&g_capture_switch_lock);
+    BOOL ok = SwitchToCaptureLocked();
+    ReleaseSRWLockExclusive(&g_capture_switch_lock);
     return ok;
 }
 
@@ -603,14 +618,14 @@ static HRESULT BeginBridge(Stream* s, VtblCtx* c, const WAVEFORMATEX* pFormat)
         BOOL have_capture = AppHooks_GetCaptureFormat(&capture_wfx.Format,
                                                       sizeof(capture_wfx)) &&
                             Format_Parse(&capture_fmt, &capture_wfx.Format);
-        uint32_t source_rate = AppHooks_GetSourceRate();
+        uint32_t source_rate = (uint32_t)(capture_fmt.rate + 0.5);
         if (have_capture && source_rate && capture_fmt.is_float &&
             capture_fmt.bits == 32 && capture_fmt.channels == 2) {
             AmbAudioFormat app_capture = fmt;
-            if (capture_fmt.rate != source_rate) {
-                LOGI("bridge: using source rate %lu Hz for capture instead of %lu Hz",
-                     (unsigned long)source_rate, (unsigned long)capture_fmt.rate);
-                capture_fmt.rate = source_rate;
+            uint32_t estimated = AppHooks_GetSourceRate();
+            if (estimated && estimated != source_rate) {
+                LOGW("bridge: tap rate %lu Hz differs from source estimate %lu Hz; using tap rate",
+                     (unsigned long)source_rate, (unsigned long)estimated);
             }
             EnterCriticalSection(&s->lock);
             s->mode = mode;
@@ -639,11 +654,11 @@ static HRESULT BeginBridge(Stream* s, VtblCtx* c, const WAVEFORMATEX* pFormat)
                                                       sizeof(capture_wfx)) &&
                             Format_Parse(&capture_fmt, &capture_wfx.Format);
         if (have_capture) {
-            uint32_t source_rate = AppHooks_GetSourceRate();
-            if (source_rate && source_rate != capture_fmt.rate) {
-                LOGI("bridge: using source rate %lu Hz for capture instead of %lu Hz",
-                     (unsigned long)source_rate, (unsigned long)capture_fmt.rate);
-                capture_fmt.rate = source_rate;
+            uint32_t source_rate = (uint32_t)(capture_fmt.rate + 0.5);
+            uint32_t estimated = AppHooks_GetSourceRate();
+            if (estimated && estimated != source_rate) {
+                LOGW("bridge: tap rate %lu Hz differs from source estimate %lu Hz; using tap rate",
+                     (unsigned long)source_rate, (unsigned long)estimated);
             }
             if (capture_fmt.rate != fmt.rate) {
                 LOGI("bridge: source capture format differs from endpoint (%lu -> %lu Hz)",
@@ -799,9 +814,25 @@ static HRESULT STDMETHODCALLTYPE Hook_Initialize(IAudioClient* This, AUDCLNT_SHA
         return orig(This, share, flags, buffer_duration, periodicity, format, session);
     }
 
-    if (s->fake) Stream_EndFake(s);
+    Stream* active = GetActiveStream();
+    if (active && active != s && Stream_IsFake(active)) {
+        LOGW("bridge: another output stream is active; forwarding this render client");
+        Stream_Release(active);
+        return orig(This, share, flags, buffer_duration, periodicity, format, session);
+    }
+    if (active) Stream_Release(active);
+
+    if (Stream_IsFake(s)) Stream_EndFake(s);
     HRESULT hr = BeginBridge(s, c, format);
     if (SUCCEEDED(hr)) return S_OK;
+
+    BOOL explicit_device = g_cfg.wasapi_device[0] ||
+                           (g_cfg.asio_driver[0] &&
+                            _wcsicmp(g_cfg.asio_driver, L"auto") != 0);
+    if (explicit_device) {
+        LOGE("bridge: selected output device failed; not using the default shared endpoint");
+        return hr;
+    }
 
     LOGW("bridge: initialization failed, falling back to the normal Windows path");
     Wasapi_EnableRaw(This);
@@ -907,33 +938,7 @@ static HRESULT STDMETHODCALLTYPE Hook_Start(IAudioClient* This)
     VtblCtx* c = CtxForObj(This);
     if (!c) return E_FAIL;
     Stream* s = Stream_Get(This, FALSE);
-    if (s && s->fake) {
-        if (s->started) return S_OK;
-        if (s->capture) {
-            s->app_submitted = 0;
-            /* Anchor the virtual clock on the first render, not on Start:
-               Start can precede the first submitted buffer by seconds. */
-            s->app_clock_start.QuadPart = 0;
-            s->clock_base = 0;
-            s->clock_base_set = 0;
-            s->suspended = FALSE;
-            s->started = TRUE;
-            Stream_Signal(s);
-            if (s->pace_event) SetEvent(s->pace_event);
-            return S_OK;
-        }
-        if (!s->sink) {
-            return AUDCLNT_E_NOT_INITIALIZED;
-        }
-        s->suspended = FALSE;
-        HRESULT hr = s->sink->Start(s->sink);
-        if (SUCCEEDED(hr)) {
-            s->started = TRUE;
-            s->sink_started = TRUE;
-            Stream_Signal(s);
-        }
-        return hr;
-    }
+    if (Stream_IsFake(s)) return Stream_Start(s);
     return ((PFN_Start)c->orig[10])(This);
 }
 
@@ -942,33 +947,7 @@ static HRESULT STDMETHODCALLTYPE Hook_Stop(IAudioClient* This)
     VtblCtx* c = CtxForObj(This);
     if (!c) return E_FAIL;
     Stream* s = Stream_Get(This, FALSE);
-    if (s && s->fake) {
-        if (s->capture) {
-            s->suspended = TRUE;
-            if (s->started && s->sink) s->sink->Stop(s->sink);
-            s->sink_started = FALSE;
-            s->started = FALSE;
-            s->app_submitted = 0;
-            s->app_clock_start.QuadPart = 0;
-            s->clock_base = 0;
-            s->clock_base_set = 0;
-            Ring_Clear(&s->ring);
-            Stream_Signal(s);
-            if (s->pace_event) SetEvent(s->pace_event);
-            return S_OK;
-        }
-        s->suspended = TRUE;
-        if (s->started && s->sink) s->sink->Stop(s->sink);
-        s->started = FALSE;
-        s->sink_started = FALSE;
-        Ring_Clear(&s->ring);
-        s->app_submitted = 0;
-        s->frames_played = 0;
-        s->clock_base = 0;
-        s->clock_base_set = 0;
-        Stream_Signal(s);
-        return S_OK;
-    }
+    if (Stream_IsFake(s)) return Stream_Stop(s);
     return ((PFN_Stop)c->orig[11])(This);
 }
 
@@ -977,34 +956,7 @@ static HRESULT STDMETHODCALLTYPE Hook_Reset(IAudioClient* This)
     VtblCtx* c = CtxForObj(This);
     if (!c) return E_FAIL;
     Stream* s = Stream_Get(This, FALSE);
-    if (s && s->fake) {
-        if (s->capture) {
-            s->suspended = TRUE;
-            if (s->started && s->sink) s->sink->Stop(s->sink);
-            s->sink_started = FALSE;
-            s->started = FALSE;
-            s->app_submitted = 0;
-            s->app_clock_start.QuadPart = 0;
-            s->clock_base = 0;
-            s->clock_base_set = 0;
-            Ring_Clear(&s->ring);
-            s->frames_played = 0;
-            Stream_Signal(s);
-            if (s->pace_event) SetEvent(s->pace_event);
-            return S_OK;
-        }
-        s->suspended = TRUE;
-        if (s->started && s->sink) s->sink->Stop(s->sink);
-        s->started = FALSE;
-        s->sink_started = FALSE;
-        Ring_Clear(&s->ring);
-        s->app_submitted = 0;
-        s->frames_played = 0;
-        s->clock_base = 0;
-        s->clock_base_set = 0;
-        Stream_Signal(s);
-        return S_OK;
-    }
+    if (Stream_IsFake(s)) return Stream_Reset(s);
     return ((PFN_Reset)c->orig[12])(This);
 }
 
@@ -1178,8 +1130,24 @@ static HRESULT STDMETHODCALLTYPE Hook_InitializeSharedAudioStream(IAudioClient* 
         return ((PFN_InitializeSharedAudioStream)c->orig[20])(This, flags, period_frames,
                                                              format, session);
     }
-    if (s->fake) Stream_EndFake(s);
-    if (SUCCEEDED(BeginBridge(s, c, format))) return S_OK;
+    Stream* active = GetActiveStream();
+    if (active && active != s && Stream_IsFake(active)) {
+        LOGW("bridge: another output stream is active; forwarding this render client");
+        Stream_Release(active);
+        return ((PFN_InitializeSharedAudioStream)c->orig[20])(This, flags, period_frames,
+                                                             format, session);
+    }
+    if (active) Stream_Release(active);
+    if (Stream_IsFake(s)) Stream_EndFake(s);
+    HRESULT hr = BeginBridge(s, c, format);
+    if (SUCCEEDED(hr)) return S_OK;
+    BOOL explicit_device = g_cfg.wasapi_device[0] ||
+                           (g_cfg.asio_driver[0] &&
+                            _wcsicmp(g_cfg.asio_driver, L"auto") != 0);
+    if (explicit_device) {
+        LOGE("InitializeSharedAudioStream: selected output device failed");
+        return hr;
+    }
 
     LOGW("InitializeSharedAudioStream bridge failed; falling back");
     return ((PFN_InitializeSharedAudioStream)c->orig[20])(This, flags, period_frames, format,

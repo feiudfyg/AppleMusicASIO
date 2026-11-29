@@ -97,52 +97,23 @@ static BOOL PathEqual(const wchar_t* a, const wchar_t* b)
     return !_wcsicmp(left, right);
 }
 
-static BOOL CopyTreeDepth(const wchar_t* source, const wchar_t* target, int depth)
+static BOOL PathHasReparseComponent(const wchar_t* path)
 {
-    if (depth > 32) return FALSE;
-    DWORD source_attrs = GetFileAttributesW(source);
-    if (source_attrs == INVALID_FILE_ATTRIBUTES ||
-        (source_attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        return FALSE;
+    if (!path || !path[0]) return FALSE;
+    wchar_t temp[MAX_PATH];
+    wcsncpy_s(temp, MAX_PATH, path, _TRUNCATE);
+    size_t len = wcslen(temp);
+    for (size_t i = 3; i < len; ++i) {
+        if (temp[i] != L'\\') continue;
+        temp[i] = 0;
+        DWORD attrs = GetFileAttributesW(temp);
+        temp[i] = L'\\';
+        if (attrs == INVALID_FILE_ATTRIBUTES) break;
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) return TRUE;
     }
-
-    wchar_t pattern[MAX_PATH];
-    _snwprintf_s(pattern, MAX_PATH, _TRUNCATE, L"%s\\*", source);
-    WIN32_FIND_DATAW fd;
-    HANDLE find = FindFirstFileW(pattern, &fd);
-    if (find == INVALID_HANDLE_VALUE) {
-        return GetLastError() == ERROR_FILE_NOT_FOUND;
-    }
-
-    if (!CreateDirectoryW(target, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
-        FindClose(find);
-        return FALSE;
-    }
-    BOOL ok = TRUE;
-    do {
-        if (!_wcsicmp(fd.cFileName, L".") || !_wcsicmp(fd.cFileName, L"..")) continue;
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
-            ok = FALSE;
-            continue;
-        }
-        wchar_t src[MAX_PATH], dst[MAX_PATH];
-        _snwprintf_s(src, MAX_PATH, _TRUNCATE, L"%s\\%s", source, fd.cFileName);
-        _snwprintf_s(dst, MAX_PATH, _TRUNCATE, L"%s\\%s", target, fd.cFileName);
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (!CopyTreeDepth(src, dst, depth + 1)) ok = FALSE;
-        } else if (!CopyFileExW(src, dst, NULL, NULL, NULL,
-                               COPY_FILE_ALLOW_DECRYPTED_DESTINATION) &&
-                   GetLastError() != ERROR_FILE_EXISTS) {
-            ok = FALSE;
-        }
-    } while (FindNextFileW(find, &fd));
-    FindClose(find);
-    return ok;
-}
-
-static BOOL CopyTree(const wchar_t* source, const wchar_t* target)
-{
-    return CopyTreeDepth(source, target, 0);
+    DWORD attrs = GetFileAttributesW(temp);
+    return attrs != INVALID_FILE_ATTRIBUTES &&
+           (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 }
 
 static BOOL ReplaceFileIfNeeded(const wchar_t* source, const wchar_t* target,
@@ -197,11 +168,24 @@ static BOOL GetReparseTarget(const wchar_t* path, wchar_t* out, DWORD count)
         free(buffer);
         return FALSE;
     }
+    DWORD header = (DWORD)offsetof(MyReparseBuffer, MountPointReparseBuffer);
+    DWORD mount_header = (DWORD)offsetof(MyMountPoint, PathBuffer);
+    if (r->ReparseDataLength < mount_header ||
+        header + (DWORD)r->ReparseDataLength > returned) {
+        free(buffer);
+        return FALSE;
+    }
+    DWORD path_bytes = (DWORD)r->ReparseDataLength - mount_header;
     USHORT offset = r->MountPointReparseBuffer.SubstituteNameOffset;
     USHORT length = r->MountPointReparseBuffer.SubstituteNameLength;
-    const BYTE* base = (const BYTE*)&r->MountPointReparseBuffer +
-                       offsetof(MyMountPoint, PathBuffer);
-    if ((DWORD)offset + length + sizeof(wchar_t) > returned) {
+    if ((offset & 1u) != 0 || (length & 1u) != 0 ||
+        offset > path_bytes || length > path_bytes - offset ||
+        length + sizeof(wchar_t) > path_bytes - offset) {
+        free(buffer);
+        return FALSE;
+    }
+    const BYTE* base = (const BYTE*)r->MountPointReparseBuffer.PathBuffer;
+    if (*(const wchar_t*)(base + offset + length) != 0) {
         free(buffer);
         return FALSE;
     }
@@ -355,7 +339,12 @@ BOOL Setup_EnsurePreferencesJunction(BOOL repair, wchar_t* message, size_t count
         return TRUE;
     }
 
-    if (GetFileAttributesW(target) == INVALID_FILE_ATTRIBUTES) {
+    if (PathHasReparseComponent(cache_final) || PathHasReparseComponent(target)) {
+        SetMessage(message, count, L"Preferences target contains a reparse point; refusing to continue");
+        return FALSE;
+    }
+    DWORD target_attrs = GetFileAttributesW(target);
+    if (target_attrs == INVALID_FILE_ATTRIBUTES) {
         SHCreateDirectoryExW(NULL, target, NULL);
     }
 
@@ -400,10 +389,6 @@ BOOL Setup_EnsurePreferencesJunction(BOOL repair, wchar_t* message, size_t count
             if (empty) {
                 RemoveDirectoryW(link);
             } else {
-                if (!CopyTree(link, target)) {
-                    SetMessage(message, count, L"Could not copy preferences; install aborted");
-                    return FALSE;
-                }
                 SYSTEMTIME st;
                 GetLocalTime(&st);
                 wchar_t backup[MAX_PATH];
@@ -571,16 +556,28 @@ static BOOL CopyInstallerPackage(const wchar_t* source_dir)
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
         wchar_t src[MAX_PATH], dst[MAX_PATH];
         _snwprintf_s(src, MAX_PATH, _TRUNCATE, L"%s\\%s", source_dir, files[i]);
-        if (GetFileAttributesW(src) == INVALID_FILE_ATTRIBUTES) continue;
         _snwprintf_s(dst, MAX_PATH, _TRUNCATE, L"%s\\%s", package, files[i]);
-        if (!_wcsicmp(src, dst)) continue;
-        if (!_wcsicmp(files[i], L"AMAudioBridge.ini") &&
-            GetFileAttributesW(dst) != INVALID_FILE_ATTRIBUTES) {
+        if (GetFileAttributesW(src) == INVALID_FILE_ATTRIBUTES) {
+            if (GetFileAttributesW(dst) != INVALID_FILE_ATTRIBUTES &&
+                !Verifier_ProtectPath(dst, FALSE)) {
+                return FALSE;
+            }
             continue;
         }
-        if (!CopyFileW(src, dst, FALSE) && GetLastError() != ERROR_FILE_EXISTS) {
+        if (!_wcsicmp(src, dst)) {
+            if (!Verifier_ProtectPath(dst, FALSE)) return FALSE;
+            continue;
+        }
+        if (!_wcsicmp(files[i], L"AMAudioBridge.ini") &&
+            GetFileAttributesW(dst) != INVALID_FILE_ATTRIBUTES) {
+            if (!Verifier_ProtectPath(dst, FALSE)) return FALSE;
+            continue;
+        }
+        DWORD error = 0;
+        if (!ReplaceFileIfNeeded(src, dst, &error) && error != ERROR_FILE_EXISTS) {
             return FALSE;
         }
+        if (!Verifier_ProtectPath(dst, FALSE)) return FALSE;
     }
     return TRUE;
 }
@@ -640,16 +637,57 @@ BOOL Setup_Install(const wchar_t* mode, wchar_t* message, size_t count)
 
     if (!Verifier_CheckRelease(source, message, count)) return FALSE;
 
-    if (!CopyInstallerPackage(source)) {
-        SetMessage(message, count, L"Could not copy the setup package to the install folder.");
+    wchar_t setup_source[MAX_PATH], setup_running[MAX_PATH];
+    _snwprintf_s(setup_source, MAX_PATH, _TRUNCATE, L"%s\\AMAudioBridgeSetup.exe", source);
+    if (!GetModuleFileNameW(NULL, setup_running, MAX_PATH) ||
+        GetFileAttributesW(setup_source) == INVALID_FILE_ATTRIBUTES) {
+        SetMessage(message, count, L"Could not resolve the running setup executable.");
         return FALSE;
     }
-    if (!CreateDesktopShortcut()) {
-        SetMessage(message, count, L"Could not create the public desktop shortcut.");
+    HANDLE setup_lock = CreateFileW(setup_source, GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (setup_lock == INVALID_HANDLE_VALUE) {
+        SetMessage(message, count, L"Setup executable is being modified; restart setup.");
+        return FALSE;
+    }
+    wchar_t running_hash[65], source_hash[65];
+    BOOL self_ok = Verifier_HashFile(setup_running, running_hash, 65) &&
+                   Verifier_HashFile(setup_source, source_hash, 65) &&
+                   _wcsicmp(running_hash, source_hash) == 0;
+    if (!self_ok) {
+        CloseHandle(setup_lock);
+        SetMessage(message, count, L"Setup executable changed after launch; refusing to install.");
+        return FALSE;
+    }
+
+    if (!Verifier_EnsureMachineDir(message, count)) {
+        CloseHandle(setup_lock);
+        return FALSE;
+    }
+    if (!CopyInstallerPackage(source)) {
+        CloseHandle(setup_lock);
+        SetMessage(message, count, L"Could not copy the setup package to the install folder. Close Apple Music and retry.");
+        return FALSE;
+    }
+    CloseHandle(setup_lock);
+
+    wchar_t setup_target[MAX_PATH];
+    _snwprintf_s(setup_target, MAX_PATH, _TRUNCATE,
+                 L"%s\\AMAudioBridgeSetup.exe", Setup_InstallDir());
+    wchar_t target_hash[65];
+    if (!Verifier_HashFile(setup_target, target_hash, 65) ||
+        _wcsicmp(source_hash, target_hash) != 0) {
+        SetMessage(message, count, L"Installed setup executable failed verification.");
         return FALSE;
     }
 
     if (!Verifier_Install(source, message, count)) return FALSE;
+
+    if (!CreateDesktopShortcut()) {
+        SetMessage(message, count, L"Could not create the public desktop shortcut.");
+        return FALSE;
+    }
 
     for (size_t i = 1; i < sizeof(files) / sizeof(files[0]); ++i) {
         wchar_t src[MAX_PATH], dst[MAX_PATH];
@@ -658,12 +696,20 @@ BOOL Setup_Install(const wchar_t* mode, wchar_t* message, size_t count)
         if (!_wcsicmp(src, dst)) continue;
         if (!_wcsicmp(files[i], L"AMAudioBridge.ini") &&
             GetFileAttributesW(dst) != INVALID_FILE_ATTRIBUTES) {
+            if (!Verifier_ProtectPath(dst, FALSE)) {
+                SetMessage(message, count, L"Could not protect the existing bridge settings.");
+                return FALSE;
+            }
             continue;
         }
         DWORD error = 0;
         if (!ReplaceFileIfNeeded(src, dst, &error) && error != ERROR_FILE_EXISTS) {
             SetMessage(message, count,
                        L"Bridge files could not be installed. Close Apple Music and retry.");
+            return FALSE;
+        }
+        if (!Verifier_ProtectPath(dst, FALSE)) {
+            SetMessage(message, count, L"Could not protect the installed bridge files.");
             return FALSE;
         }
     }

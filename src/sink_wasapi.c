@@ -331,6 +331,25 @@ static void WasapiSink_ReleaseClient(WasapiSink* sink)
     sink->own_client = FALSE;
 }
 
+static void WasapiSink_CloseEvents(WasapiSink* sink)
+{
+    if (sink->event) {
+        CloseHandle(sink->event);
+        sink->event = NULL;
+    }
+    if (sink->done) {
+        CloseHandle(sink->done);
+        sink->done = NULL;
+    }
+}
+
+static void WasapiSink_FailOpen(WasapiSink* sink)
+{
+    if (sink->own_client && sink->client) sink->fns.Reset(sink->client);
+    WasapiSink_CloseEvents(sink);
+    WasapiSink_ReleaseClient(sink);
+}
+
 static HRESULT WasapiSink_CreateClient(IAudioClient** out)
 {
     *out = NULL;
@@ -366,8 +385,8 @@ static void WasapiSink_ClosePrevious(WasapiSink* self)
     ReleaseSRWLockExclusive(&g_wasapi_lock);
 
     if (prev) {
-        LOGI("WASAPI exclusive: stopping previous stream before opening a new one");
-        WasapiSink_Stop(&prev->base);
+        LOGI("WASAPI exclusive: closing previous stream before opening a new one");
+        prev->base.Close(&prev->base);
     }
 }
 
@@ -436,10 +455,7 @@ static HRESULT WasapiSink_Open(AmbSink* base, Stream* stream, const AmbAudioForm
     sink->event = CreateEventW(NULL, FALSE, FALSE, NULL);
     sink->done = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!sink->event || !sink->done) {
-        if (sink->event) CloseHandle(sink->event);
-        if (sink->done) CloseHandle(sink->done);
-        sink->event = NULL;
-        sink->done = NULL;
+        WasapiSink_CloseEvents(sink);
         WasapiSink_ReleaseClient(sink);
         return E_FAIL;
     }
@@ -470,8 +486,7 @@ static HRESULT WasapiSink_Open(AmbSink* base, Stream* stream, const AmbAudioForm
     }
     if (FAILED(hr)) {
         LOGE("WASAPI: exclusive Initialize failed (hr=0x%08lx)", (unsigned long)hr);
-        CloseHandle(sink->event);
-        sink->event = NULL;
+        WasapiSink_CloseEvents(sink);
         WasapiSink_ReleaseClient(sink);
         return hr;
     }
@@ -480,10 +495,7 @@ static HRESULT WasapiSink_Open(AmbSink* base, Stream* stream, const AmbAudioForm
     hr = sink->fns.GetBufferSize(sink->client, &frames);
     if (FAILED(hr) || frames == 0) {
         LOGE("WASAPI: GetBufferSize failed (hr=0x%08lx)", (unsigned long)hr);
-        sink->fns.Reset(sink->client);
-        CloseHandle(sink->event);
-        sink->event = NULL;
-        WasapiSink_ReleaseClient(sink);
+        WasapiSink_FailOpen(sink);
         return E_FAIL;
     }
 
@@ -491,10 +503,7 @@ static HRESULT WasapiSink_Open(AmbSink* base, Stream* stream, const AmbAudioForm
         hr = sink->fns.SetEventHandle(sink->client, sink->event);
         if (FAILED(hr)) {
             LOGE("WASAPI: SetEventHandle failed (hr=0x%08lx)", (unsigned long)hr);
-            sink->fns.Reset(sink->client);
-            CloseHandle(sink->event);
-            sink->event = NULL;
-            WasapiSink_ReleaseClient(sink);
+            WasapiSink_FailOpen(sink);
             return hr;
         }
     }
@@ -502,10 +511,7 @@ static HRESULT WasapiSink_Open(AmbSink* base, Stream* stream, const AmbAudioForm
     hr = sink->fns.GetService(sink->client, &IID_IAudioRenderClient, (void**)&sink->render);
     if (FAILED(hr) || !sink->render) {
         LOGE("WASAPI: GetService(IAudioRenderClient) failed (hr=0x%08lx)", (unsigned long)hr);
-        sink->fns.Reset(sink->client);
-        CloseHandle(sink->event);
-        sink->event = NULL;
-        WasapiSink_ReleaseClient(sink);
+        WasapiSink_FailOpen(sink);
         return E_FAIL;
     }
 
@@ -617,14 +623,7 @@ static void WasapiSink_Close(AmbSink* base)
         sink->render->lpVtbl->Release(sink->render);
         sink->render = NULL;
     }
-    if (sink->event) {
-        CloseHandle(sink->event);
-        sink->event = NULL;
-    }
-    if (sink->done) {
-        CloseHandle(sink->done);
-        sink->done = NULL;
-    }
+    WasapiSink_CloseEvents(sink);
     if (sink->conv) {
         free(sink->conv);
         sink->conv = NULL;

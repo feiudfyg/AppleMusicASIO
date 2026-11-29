@@ -8,6 +8,8 @@ static BOOL g_log_cs_ready = FALSE;
 static HANDLE g_log_handle = INVALID_HANDLE_VALUE;
 static int g_log_level = 1;
 static wchar_t g_log_dir[MAX_PATH] = L".";
+static wchar_t g_log_path[MAX_PATH] = L"";
+static ULONGLONG g_log_bytes = 0;
 
 static void Log_MakeDir(const wchar_t* dir)
 {
@@ -43,10 +45,20 @@ static void Log_Rotate(const wchar_t* path)
 static void Log_OpenFile(const wchar_t* path)
 {
     Log_Rotate(path);
+    wcsncpy_s(g_log_path, MAX_PATH, path, _TRUNCATE);
     g_log_handle = CreateFileW(path, FILE_APPEND_DATA,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (g_log_handle == INVALID_HANDLE_VALUE) g_log_handle = NULL;
+    g_log_bytes = 0;
+    if (g_log_handle == INVALID_HANDLE_VALUE) {
+        g_log_handle = NULL;
+        g_log_path[0] = 0;
+    } else {
+        LARGE_INTEGER size;
+        if (GetFileSizeEx(g_log_handle, &size) && size.QuadPart > 0) {
+            g_log_bytes = (ULONGLONG)size.QuadPart;
+        }
+    }
 }
 
 void Log_Init(HMODULE module)
@@ -85,6 +97,7 @@ void Log_Init(HMODULE module)
             Log_MakeDir(dir);
             _snwprintf_s(log_path, MAX_PATH, _TRUNCATE, L"%s\\bridge.log", dir);
             Log_OpenFile(log_path);
+            if (g_log_handle) wcsncpy_s(g_log_dir, MAX_PATH, dir, _TRUNCATE);
         }
     }
 
@@ -163,9 +176,16 @@ void Log_Write(int level, const char* file, int line, const char* fmt, ...)
     }
 
     EnterCriticalSection(&g_log_cs);
+    if (g_log_handle &&
+        g_log_bytes + total + 1 > AMB_LOG_MAX_BYTES) {
+        CloseHandle(g_log_handle);
+        g_log_handle = NULL;
+        if (g_log_path[0]) Log_OpenFile(g_log_path);
+    }
     if (g_log_handle) {
         DWORD written = 0;
         WriteFile(g_log_handle, linebuf, (DWORD)(total + 1), &written, NULL);
+        g_log_bytes += written;
         if (level <= 1) FlushFileBuffers(g_log_handle);
     }
     LeaveCriticalSection(&g_log_cs);

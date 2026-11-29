@@ -1,7 +1,7 @@
 #include "config.h"
 #include "log.h"
 
-AmbConfig g_cfg = {
+static const AmbConfig g_cfg_defaults = {
     .mode = AMB_MODE_AUTO,
     .log_level = 1,
     .volume_control = FALSE,
@@ -11,6 +11,19 @@ AmbConfig g_cfg = {
     .follow_source_rate = FALSE,
     .wasapi_device = L""
 };
+
+static AmbConfig g_cfg_snapshots[8];
+static volatile LONG g_cfg_index = -1;
+static SRWLOCK g_cfg_write_lock = SRWLOCK_INIT;
+
+const AmbConfig* Config_Current(void)
+{
+    LONG index = InterlockedCompareExchange(&g_cfg_index, 0, 0);
+    if (index < 0 || index >= (LONG)(sizeof(g_cfg_snapshots) / sizeof(g_cfg_snapshots[0]))) {
+        return &g_cfg_defaults;
+    }
+    return &g_cfg_snapshots[index];
+}
 
 static wchar_t g_ini_path[MAX_PATH] = L"";
 static FILETIME g_ini_write_time;
@@ -102,60 +115,75 @@ static BOOL IniGetBool(const wchar_t* section, const wchar_t* key, BOOL def)
     return def;
 }
 
+void Config_ApplySelection(AmbConfig* cfg, AmbMode ini_mode, BOOL has_registry_mode,
+                           AmbMode registry_mode, const wchar_t* registry_device)
+{
+    if (!cfg) return;
+    cfg->mode = ini_mode;
+    cfg->wasapi_device[0] = 0;
+    if (cfg->mode == AMB_MODE_MONITOR || cfg->mode == AMB_MODE_OFF) return;
+
+    if (has_registry_mode) cfg->mode = registry_mode;
+    if (cfg->mode == AMB_MODE_MONITOR || cfg->mode == AMB_MODE_OFF) return;
+    if (!registry_device || !registry_device[0]) return;
+
+    BOOL wasapi_device = !_wcsnicmp(registry_device, L"wasapi:", 7);
+    BOOL asio_device = !_wcsnicmp(registry_device, L"asio:", 5);
+    if (cfg->mode == AMB_MODE_AUTO ||
+        (cfg->mode == AMB_MODE_EXCLUSIVE && wasapi_device) ||
+        (cfg->mode == AMB_MODE_ASIO && asio_device)) {
+        if (wasapi_device) {
+            cfg->mode = AMB_MODE_EXCLUSIVE;
+            wcsncpy_s(cfg->wasapi_device, 512, registry_device + 7, _TRUNCATE);
+        } else if (asio_device) {
+            cfg->mode = AMB_MODE_ASIO;
+            wcsncpy_s(cfg->asio_driver, 128, registry_device + 5, _TRUNCATE);
+        }
+    }
+}
+
 void Config_Load(void)
 {
+    AcquireSRWLockExclusive(&g_cfg_write_lock);
     _snwprintf_s(g_ini_path, MAX_PATH, _TRUNCATE, L"%s\\AMAudioBridge.ini", Log_Dir());
+
+    LONG current = InterlockedCompareExchange(&g_cfg_index, 0, 0);
+    LONG next = (current + 1) & 7;
+    AmbConfig* cfg = &g_cfg_snapshots[next];
+    *cfg = g_cfg_defaults;
 
     wchar_t mode[32];
     IniGetString(L"Bridge", L"Mode", L"auto", mode, 32);
     g_ini_mode = ParseMode(mode);
-    g_cfg.mode = g_ini_mode;
     g_registry_mode_valid = ReadRegistryMode(&g_registry_mode);
-    if (g_registry_mode_valid) g_cfg.mode = g_registry_mode;
 
-    g_cfg.log_level = IniGetInt(L"Bridge", L"LogLevel", 1);
-    g_cfg.follow_source_rate = IniGetBool(L"Bridge", L"FollowSourceRate", FALSE);
+    cfg->log_level = IniGetInt(L"Bridge", L"LogLevel", 1);
+    cfg->follow_source_rate = IniGetBool(L"Bridge", L"FollowSourceRate", FALSE);
 
     wchar_t volume[32];
     IniGetString(L"Bridge", L"VolumeControl", L"unity", volume, 32);
-    g_cfg.volume_control = _wcsicmp(volume, L"app") == 0;
+    cfg->volume_control = _wcsicmp(volume, L"app") == 0;
 
-    IniGetString(L"ASIO", L"Driver", L"auto", g_cfg.asio_driver, 128);
-    g_cfg.asio_buffer_frames = IniGetInt(L"ASIO", L"BufferSize", 0);
+    IniGetString(L"ASIO", L"Driver", L"auto", cfg->asio_driver, 128);
+    cfg->asio_buffer_frames = IniGetInt(L"ASIO", L"BufferSize", 0);
 
-    g_cfg.wasapi_buffer_ms = IniGetInt(L"WASAPI", L"BufferMs", 20);
-    if (g_cfg.wasapi_buffer_ms < 4) g_cfg.wasapi_buffer_ms = 4;
+    cfg->wasapi_buffer_ms = IniGetInt(L"WASAPI", L"BufferMs", 20);
+    if (cfg->wasapi_buffer_ms < 4) cfg->wasapi_buffer_ms = 4;
 
-    g_cfg.wasapi_device[0] = 0;
     g_registry_device_valid = ReadRegistryDevice(g_registry_device, 512);
-    if (g_registry_device_valid &&
-        g_cfg.mode != AMB_MODE_MONITOR && g_cfg.mode != AMB_MODE_OFF) {
-        BOOL wasapi_device = !_wcsnicmp(g_registry_device, L"wasapi:", 7);
-        BOOL asio_device = !_wcsnicmp(g_registry_device, L"asio:", 5);
-        if (g_cfg.mode == AMB_MODE_AUTO ||
-            (g_cfg.mode == AMB_MODE_EXCLUSIVE && wasapi_device) ||
-            (g_cfg.mode == AMB_MODE_ASIO && asio_device)) {
-            if (wasapi_device) {
-                g_cfg.mode = AMB_MODE_EXCLUSIVE;
-                wcsncpy_s(g_cfg.wasapi_device, 512,
-                          g_registry_device + 7, _TRUNCATE);
-            } else if (asio_device) {
-                g_cfg.mode = AMB_MODE_ASIO;
-                wcsncpy_s(g_cfg.asio_driver, 128,
-                          g_registry_device + 5, _TRUNCATE);
-            }
-        }
-    }
+    Config_ApplySelection(cfg, g_ini_mode, g_registry_mode_valid, g_registry_mode,
+                          g_registry_device_valid ? g_registry_device : NULL);
 
-    Log_SetLevel(g_cfg.log_level);
+    InterlockedExchange(&g_cfg_index, next);
+    Log_SetLevel(cfg->log_level);
     LOGI("config: %ls", g_ini_path[0] ? g_ini_path : L"(defaults)");
     LOGI("config: mode=%s log=%d volume=%s driver=%ls buffer=%d wasapi_buf=%dms follow_source=%d",
-         Config_ModeName(g_cfg.mode), g_cfg.log_level,
-         g_cfg.volume_control ? "app" : "unity",
-         g_cfg.asio_driver, g_cfg.asio_buffer_frames,
-         g_cfg.wasapi_buffer_ms, g_cfg.follow_source_rate ? 1 : 0);
+         Config_ModeName(cfg->mode), cfg->log_level,
+         cfg->volume_control ? "app" : "unity",
+         cfg->asio_driver, cfg->asio_buffer_frames,
+         cfg->wasapi_buffer_ms, cfg->follow_source_rate ? 1 : 0);
     LOGI("config: selected device=%ls",
-         g_cfg.mode == AMB_MODE_ASIO ? g_cfg.asio_driver : g_cfg.wasapi_device);
+         cfg->mode == AMB_MODE_ASIO ? cfg->asio_driver : cfg->wasapi_device);
 
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (g_ini_path[0] && GetFileAttributesExW(g_ini_path, GetFileExInfoStandard, &fad)) {
@@ -164,6 +192,7 @@ void Config_Load(void)
     } else {
         g_ini_has_time = FALSE;
     }
+    ReleaseSRWLockExclusive(&g_cfg_write_lock);
 }
 
 BOOL Config_ReloadIfChanged(void)

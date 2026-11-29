@@ -68,12 +68,15 @@ static HRESULT AsioSink_Open(AmbSink* base, Stream* stream, const AmbAudioFormat
 
     HRESULT hr = AsioHost_OpenStream((double)fmt->rate, (int)fmt->channels,
                                      g_cfg.asio_buffer_frames, &sink->info);
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) {
+        AsioHost_Close();
+        return hr;
+    }
 
     if (sink->info.rate > 0 && sink->info.rate != (double)fmt->rate) {
         LOGE("ASIO: driver is running at %.0f Hz but the app requested %lu Hz",
              sink->info.rate, (unsigned long)fmt->rate);
-        AsioHost_CloseStream();
+        AsioHost_Close();
         return E_FAIL;
     }
 
@@ -81,7 +84,7 @@ static HRESULT AsioSink_Open(AmbSink* base, Stream* stream, const AmbAudioFormat
     if (!Asio_MapNativeFormat(sink->info.sample_type, fmt->rate, fmt->channels, &native)) {
         LOGE("ASIO: unsupported sample type %s (%ld)",
              Asio_SampleTypeName(sink->info.sample_type), sink->info.sample_type);
-        AsioHost_CloseStream();
+        AsioHost_Close();
         return E_FAIL;
     }
 
@@ -101,7 +104,7 @@ static HRESULT AsioSink_Open(AmbSink* base, Stream* stream, const AmbAudioFormat
         Format_ToString(&native, have, sizeof(have));
         LOGE("ASIO: app format %s cannot feed driver format %s without resampling",
              want, have);
-        AsioHost_CloseStream();
+        AsioHost_Close();
         return E_FAIL;
     }
 

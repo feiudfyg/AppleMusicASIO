@@ -18,11 +18,46 @@ static LONG64 Stream_GetAppFramesPlayedLocked(Stream* s);
 /* Fake IAudioRenderClient                                             */
 /* ------------------------------------------------------------------ */
 
+struct AmbStaging {
+    uint8_t* data;
+    uint32_t frames;
+    volatile LONG refs;
+};
+
+static AmbStaging* Staging_Create(uint32_t frames, uint32_t frame_bytes)
+{
+    if (!frames || !frame_bytes) return NULL;
+    AmbStaging* st = (AmbStaging*)calloc(1, sizeof(*st));
+    if (!st) return NULL;
+    st->data = (uint8_t*)calloc(frames, frame_bytes);
+    if (!st->data) {
+        free(st);
+        return NULL;
+    }
+    st->frames = frames;
+    st->refs = 1;
+    return st;
+}
+
+static void Staging_AddRef(AmbStaging* st)
+{
+    if (st) InterlockedIncrement(&st->refs);
+}
+
+static void Staging_Release(AmbStaging* st)
+{
+    if (st && InterlockedDecrement(&st->refs) == 0) {
+        free(st->data);
+        free(st);
+    }
+}
+
 struct FakeRender {
     IAudioRenderClientVtbl* lpVtbl;
     LONG refs;
     Stream* stream;
     UINT32 requested;
+    AmbStaging* active;
 };
 
 static HRESULT STDMETHODCALLTYPE Render_QueryInterface(IAudioRenderClient* This, REFIID riid,
@@ -50,6 +85,7 @@ static ULONG STDMETHODCALLTYPE Render_Release(IAudioRenderClient* This)
     LONG refs = InterlockedDecrement(&self->refs);
     if (refs == 0) {
         Stream* s = self->stream;
+        if (self->active) Staging_Release(self->active);
         free(self);
         Stream_Release(s);
     }
@@ -66,12 +102,16 @@ static HRESULT STDMETHODCALLTYPE Render_GetBuffer(IAudioRenderClient* This,
 
     for (int attempt = 0; attempt < 500; ++attempt) {
         EnterCriticalSection(&s->lock);
-        if (!s->fake || !s->staging) {
+        if (s->sink_error) {
+            LeaveCriticalSection(&s->lock);
+            return AUDCLNT_E_DEVICE_INVALIDATED;
+        }
+        if (!s->fake || !s->staging || !s->staging->data) {
             LeaveCriticalSection(&s->lock);
             return AUDCLNT_E_NOT_INITIALIZED;
         }
         if (NumFramesRequested > s->ring.cap_frames ||
-            (s->staging_frames && NumFramesRequested > s->staging_frames)) {
+            NumFramesRequested > s->staging->frames) {
             LeaveCriticalSection(&s->lock);
             return E_INVALIDARG;
         }
@@ -85,8 +125,12 @@ static HRESULT STDMETHODCALLTYPE Render_GetBuffer(IAudioRenderClient* This,
             ready = (pending + NumFramesRequested) <= s->app_period_frames;
         }
         if (ready) {
+            AmbStaging* st = s->staging;
+            Staging_AddRef(st);
+            if (self->active) Staging_Release(self->active);
+            self->active = st;
             self->requested = NumFramesRequested;
-            *ppData = s->staging;
+            *ppData = st->data;
             LeaveCriticalSection(&s->lock);
             return S_OK;
         }
@@ -99,8 +143,25 @@ static HRESULT STDMETHODCALLTYPE Render_GetBuffer(IAudioRenderClient* This,
     }
 
     EnterCriticalSection(&s->lock);
+    if (s->sink_error) {
+        LeaveCriticalSection(&s->lock);
+        return AUDCLNT_E_DEVICE_INVALIDATED;
+    }
+    if (!s->fake || !s->staging || !s->staging->data) {
+        LeaveCriticalSection(&s->lock);
+        return AUDCLNT_E_NOT_INITIALIZED;
+    }
+    if (NumFramesRequested > s->ring.cap_frames ||
+        NumFramesRequested > s->staging->frames) {
+        LeaveCriticalSection(&s->lock);
+        return E_INVALIDARG;
+    }
+    AmbStaging* st = s->staging;
+    Staging_AddRef(st);
+    if (self->active) Staging_Release(self->active);
+    self->active = st;
     self->requested = NumFramesRequested;
-    *ppData = s->staging;
+    *ppData = st->data;
     LeaveCriticalSection(&s->lock);
     return S_OK;
 }
@@ -113,15 +174,20 @@ static HRESULT STDMETHODCALLTYPE Render_ReleaseBuffer(IAudioRenderClient* This,
     FakeRender* self = (FakeRender*)This;
     Stream* s = self->stream;
     if (!s) return E_FAIL;
+    AmbStaging* st = self->active;
 
     EnterCriticalSection(&s->lock);
-    if (!s->fake || !s->staging) {
+    if (!st || !s->fake || !s->staging || s->staging != st || !st->data) {
         LeaveCriticalSection(&s->lock);
+        self->requested = 0;
+        self->active = NULL;
+        Staging_Release(st);
         return AUDCLNT_E_NOT_INITIALIZED;
     }
     UINT32 n = NumFramesWritten;
     if (n > self->requested) n = self->requested;
     if (n > s->ring.cap_frames) n = s->ring.cap_frames;
+    if (n > st->frames) n = st->frames;
 
     if (s->capture) {
         /* The virtual endpoint clock starts at the first app render after
@@ -140,13 +206,15 @@ static HRESULT STDMETHODCALLTYPE Render_ReleaseBuffer(IAudioRenderClient* This,
         }
         InterlockedExchangeAdd64(&s->app_submitted, (LONG64)n);
         self->requested = 0;
+        self->active = NULL;
         LeaveCriticalSection(&s->lock);
+        Staging_Release(st);
         return S_OK;
     }
     if (dwFlags & AUDCLNT_BUFFERFLAGS_SILENT) {
-        memset(s->staging, 0, (size_t)n * s->app_fmt.frame_bytes);
+        memset(st->data, 0, (size_t)n * s->app_fmt.frame_bytes);
     }
-    UINT32 written = Ring_Write(&s->ring, s->staging, n);
+    UINT32 written = Ring_Write(&s->ring, st->data, n);
     if (written < n) {
         LONG drops = InterlockedIncrement(&g_render_dropped);
         if ((drops & 0x3F) == 1) {
@@ -155,7 +223,9 @@ static HRESULT STDMETHODCALLTYPE Render_ReleaseBuffer(IAudioRenderClient* This,
         }
     }
     self->requested = 0;
+    self->active = NULL;
     LeaveCriticalSection(&s->lock);
+    Staging_Release(st);
     return S_OK;
 }
 
@@ -736,6 +806,7 @@ Stream* Stream_Get(IAudioClient* client, BOOL create)
         }
     }
     ReleaseSRWLockExclusive(&g_streams_lock);
+    if (s->pace_event) CloseHandle(s->pace_event);
     DeleteCriticalSection(&s->lock);
     free(s);
     return NULL;
@@ -790,6 +861,7 @@ static void Stream_CloseSinkLocked(Stream* s)
     s->app_clock_start.QuadPart = 0;
     s->clock_base = 0;
     s->clock_base_set = 0;
+    s->sink_error = FALSE;
     s->staging_frames = 0;
 }
 
@@ -815,7 +887,7 @@ static void Stream_Destroy(Stream* s)
     EnterCriticalSection(&s->lock);
     Stream_CloseSinkLocked(s);
     Ring_Free(&s->ring);
-    free(s->staging);
+    Staging_Release(s->staging);
     s->staging = NULL;
     LeaveCriticalSection(&s->lock);
     if (s->pace_event) CloseHandle(s->pace_event);
@@ -881,7 +953,7 @@ BOOL Stream_BeginFake(Stream* s, const AmbAudioFormat* fmt, int mode,
     EnterCriticalSection(&s->lock);
     Stream_CloseSinkLocked(s);
     Ring_Free(&s->ring);
-    free(s->staging);
+    Staging_Release(s->staging);
     s->staging = NULL;
 
     s->app_fmt = *fmt;
@@ -924,7 +996,7 @@ BOOL Stream_BeginFake(Stream* s, const AmbAudioFormat* fmt, int mode,
         return FALSE;
     }
 
-    s->staging = (uint8_t*)calloc(s->ring.cap_frames, fmt->frame_bytes);
+    s->staging = Staging_Create(s->ring.cap_frames, fmt->frame_bytes);
     if (!s->staging) {
         sink->Close(sink);
         free(sink);
@@ -932,7 +1004,6 @@ BOOL Stream_BeginFake(Stream* s, const AmbAudioFormat* fmt, int mode,
         LeaveCriticalSection(&s->lock);
         return FALSE;
     }
-    s->staging_frames = s->ring.cap_frames;
 
     sink->SetRing(sink, &s->ring);
     s->sink = sink;
@@ -962,7 +1033,7 @@ BOOL Stream_BeginCapture(Stream* s, const AmbAudioFormat* app_fmt,
     InterlockedIncrement(&s->capture_epoch);
     Stream_CloseSinkLocked(s);
     Ring_Free(&s->ring);
-    free(s->staging);
+    Staging_Release(s->staging);
     s->staging = NULL;
 
     s->app_fmt = *app_fmt;
@@ -990,14 +1061,13 @@ BOOL Stream_BeginCapture(Stream* s, const AmbAudioFormat* app_fmt,
         return FALSE;
     }
 
-    s->staging = (uint8_t*)calloc(period, app_fmt->frame_bytes);
+    s->staging = Staging_Create(period, app_fmt->frame_bytes);
     if (!s->staging) {
         Ring_Free(&s->ring);
         s->capture = FALSE;
         LeaveCriticalSection(&s->lock);
         return FALSE;
     }
-    s->staging_frames = period;
 
     s->sink = NULL;
     s->app_period_frames = period;
@@ -1021,7 +1091,7 @@ BOOL Stream_ResumeCapture(Stream* s, const AmbAudioFormat* app_fmt,
     if (!s || !app_fmt || !capture_fmt) return FALSE;
 
     EnterCriticalSection(&s->lock);
-    if (!s->capture || !s->sink || !s->ring.data || !s->staging ||
+    if (s->sink_error || !s->capture || !s->sink || !s->ring.data || !s->staging ||
         !Format_Equal(&s->capture_fmt, capture_fmt)) {
         LeaveCriticalSection(&s->lock);
         return FALSE;
@@ -1047,13 +1117,98 @@ BOOL Stream_ResumeCapture(Stream* s, const AmbAudioFormat* app_fmt,
     return TRUE;
 }
 
+BOOL Stream_IsFake(Stream* s)
+{
+    if (!s) return FALSE;
+    EnterCriticalSection(&s->lock);
+    BOOL fake = s->fake;
+    LeaveCriticalSection(&s->lock);
+    return fake;
+}
+
+HRESULT Stream_Start(Stream* s)
+{
+    if (!s) return E_INVALIDARG;
+    HRESULT hr = S_OK;
+    BOOL signal = FALSE;
+    EnterCriticalSection(&s->lock);
+    if (!s->fake) {
+        hr = AUDCLNT_E_NOT_INITIALIZED;
+    } else if (s->sink_error) {
+        hr = AUDCLNT_E_DEVICE_INVALIDATED;
+    } else if (s->started) {
+        hr = S_OK;
+    } else if (s->capture) {
+        s->app_submitted = 0;
+        s->app_clock_start.QuadPart = 0;
+        s->clock_base = 0;
+        s->clock_base_set = 0;
+        s->suspended = FALSE;
+        s->started = TRUE;
+        signal = TRUE;
+    } else {
+        if (!s->sink) {
+            hr = AUDCLNT_E_NOT_INITIALIZED;
+        } else {
+            s->suspended = FALSE;
+            hr = s->sink->Start(s->sink);
+            if (SUCCEEDED(hr)) {
+                s->started = TRUE;
+                s->sink_started = TRUE;
+                signal = TRUE;
+            } else {
+                s->sink_error = TRUE;
+            }
+        }
+    }
+    LeaveCriticalSection(&s->lock);
+    if (signal) {
+        Stream_Signal(s);
+        if (s->pace_event) SetEvent(s->pace_event);
+    }
+    return hr;
+}
+
+static void Stream_StopLocked(Stream* s)
+{
+    s->suspended = TRUE;
+    if ((s->started || s->sink_started) && s->sink) s->sink->Stop(s->sink);
+    s->sink_started = FALSE;
+    s->started = FALSE;
+    s->app_submitted = 0;
+    s->app_clock_start.QuadPart = 0;
+    s->clock_base = 0;
+    s->clock_base_set = 0;
+    s->frames_played = 0;
+    s->capture_frames = 0;
+    Ring_Clear(&s->ring);
+}
+
+HRESULT Stream_Stop(Stream* s)
+{
+    if (!s) return E_INVALIDARG;
+    EnterCriticalSection(&s->lock);
+    BOOL fake = s->fake;
+    if (fake) Stream_StopLocked(s);
+    LeaveCriticalSection(&s->lock);
+    if (!fake) return AUDCLNT_E_NOT_INITIALIZED;
+    Stream_Signal(s);
+    if (s->pace_event) SetEvent(s->pace_event);
+    return S_OK;
+}
+
+HRESULT Stream_Reset(Stream* s)
+{
+    return Stream_Stop(s);
+}
+
 void Stream_SuspendFake(Stream* s)
 {
     if (!s) return;
     EnterCriticalSection(&s->lock);
     if (s->fake) {
         s->suspended = TRUE;
-        if (s->started && s->sink) s->sink->Stop(s->sink);
+        if ((s->started || s->sink_started) && s->sink) s->sink->Stop(s->sink);
         s->sink_started = FALSE;
         s->started = FALSE;
         s->app_submitted = 0;
@@ -1074,7 +1229,7 @@ void Stream_SuspendCapture(Stream* s)
     EnterCriticalSection(&s->lock);
     if (s->capture) {
         s->suspended = TRUE;
-        if (s->started && s->sink) s->sink->Stop(s->sink);
+        if ((s->started || s->sink_started) && s->sink) s->sink->Stop(s->sink);
         s->sink_started = FALSE;
         s->started = FALSE;
         s->app_submitted = 0;
@@ -1146,6 +1301,7 @@ static BOOL EnsureCaptureSinkImpl(Stream* s)
     mode = s->mode;
     have_real_fns = s->has_real_fns;
     real_fns = s->real_fns;
+    LONG epoch = InterlockedCompareExchange(&s->capture_epoch, 0, 0);
     LeaveCriticalSection(&s->lock);
 
     AmbSink* sink = NULL;
@@ -1160,7 +1316,9 @@ static BOOL EnsureCaptureSinkImpl(Stream* s)
     }
 
     EnterCriticalSection(&s->lock);
-    if (!s->capture || s->sink) {
+    if (!s->capture || s->sink ||
+        InterlockedCompareExchange(&s->capture_epoch, 0, 0) != epoch ||
+        !Format_Equal(&s->capture_fmt, &fmt) || !s->ring.data) {
         BOOL ready = s->capture && s->sink != NULL;
         LeaveCriticalSection(&s->lock);
         sink->Close(sink);
@@ -1204,7 +1362,11 @@ static DWORD WINAPI CaptureSinkThread(void* parameter)
 
 static void RequestCaptureSink(Stream* s)
 {
-    if (!s || !s->capture || s->sink) return;
+    if (!s) return;
+    EnterCriticalSection(&s->lock);
+    BOOL need = s->capture && !s->suspended && !s->sink && !s->sink_error;
+    LeaveCriticalSection(&s->lock);
+    if (!need) return;
     if (InterlockedCompareExchange(&s->sink_starting, 1, 0) != 0) return;
 
     LOGI("capture: request ASIO sink");
@@ -1281,6 +1443,7 @@ BOOL Stream_WriteCapture(Stream* s, const void* data, uint32_t frames)
              (unsigned long)Ring_Fill(&s->ring));
     }
     uint32_t prefill = 1024;
+    BOOL sink_failed = FALSE;
     if (s->sink && !s->sink_started && Ring_Fill(&s->ring) >= prefill) {
         s->sink_started = TRUE;
         LOGI("capture: starting sink after prefill %lu frames",
@@ -1289,9 +1452,20 @@ BOOL Stream_WriteCapture(Stream* s, const void* data, uint32_t frames)
         if (FAILED(hr)) {
             LOGW("capture: sink start failed 0x%08lx", (unsigned long)hr);
             s->sink_started = FALSE;
+            s->started = FALSE;
+            s->capture = FALSE;
+            sink_failed = TRUE;
+            Ring_Clear(&s->ring);
         }
     }
     LeaveCriticalSection(&s->lock);
+    if (sink_failed) {
+        Stream_EndFake(s);
+        EnterCriticalSection(&s->lock);
+        s->sink_error = TRUE;
+        LeaveCriticalSection(&s->lock);
+        if (s->pace_event) SetEvent(s->pace_event);
+    }
 
     if (written < frames) {
         static volatile LONG warned = 0;

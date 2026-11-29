@@ -1,6 +1,6 @@
 param(
-    [string]$BuildDir = 'bin\x64\Release\v070',
-    [string]$Version = '0.7.0'
+    [string]$BuildDir = 'bin\x64\Release\v081',
+    [string]$Version = '0.8.1'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -28,6 +28,7 @@ foreach ($name in $files) {
     Copy-Item $source (Join-Path $release $name)
 }
 Copy-Item (Join-Path $root 'README.md') (Join-Path $release 'README.md')
+Copy-Item (Join-Path $root 'CHANGELOG.md') (Join-Path $release 'CHANGELOG.md')
 Copy-Item (Join-Path $root 'LICENSE') (Join-Path $release 'LICENSE')
 
 $bridgeHash = (Get-FileHash (Join-Path $release 'AMAudioBridge.dll') -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -37,7 +38,7 @@ if ($shimText.IndexOf($bridgeHash, [System.StringComparison]::OrdinalIgnoreCase)
     throw "AMVerifierShim.dll does not contain the packaged bridge hash"
 }
 
-foreach ($textFile in @('README.md', 'AMAudioBridge.ini', 'LICENSE')) {
+foreach ($textFile in @('README.md', 'CHANGELOG.md', 'AMAudioBridge.ini', 'LICENSE')) {
     $bytes = [System.IO.File]::ReadAllBytes((Join-Path $release $textFile))
     foreach ($value in $bytes) {
         if ($value -gt 127) { throw "non-ASCII release file: $textFile" }

@@ -1,4 +1,5 @@
 #include "common.h"
+#include "config.h"
 #include "format.h"
 #include "ring.h"
 
@@ -58,10 +59,53 @@ static void TestRing(void)
     Ring_Free(&ring);
 }
 
+static void TestConfigSelection(void)
+{
+    AmbConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    wcscpy_s(cfg.asio_driver, 128, L"auto");
+
+    Config_ApplySelection(&cfg, AMB_MODE_MONITOR, TRUE, AMB_MODE_EXCLUSIVE,
+                          L"wasapi:{device}");
+    Check(cfg.mode == AMB_MODE_MONITOR, "monitor wins over registry device");
+    Check(cfg.wasapi_device[0] == 0, "monitor ignores device");
+
+    memset(&cfg, 0, sizeof(cfg));
+    wcscpy_s(cfg.asio_driver, 128, L"auto");
+    Config_ApplySelection(&cfg, AMB_MODE_OFF, TRUE, AMB_MODE_ASIO, L"asio:driver");
+    Check(cfg.mode == AMB_MODE_OFF, "off wins over registry device");
+    Check(!wcscmp(cfg.asio_driver, L"auto"), "off ignores asio device");
+
+    memset(&cfg, 0, sizeof(cfg));
+    wcscpy_s(cfg.asio_driver, 128, L"auto");
+    Config_ApplySelection(&cfg, AMB_MODE_AUTO, FALSE, AMB_MODE_AUTO, L"wasapi:{abc}");
+    Check(cfg.mode == AMB_MODE_EXCLUSIVE, "auto selects wasapi device");
+    Check(!wcscmp(cfg.wasapi_device, L"{abc}"), "wasapi device prefix removed");
+
+    memset(&cfg, 0, sizeof(cfg));
+    wcscpy_s(cfg.asio_driver, 128, L"auto");
+    Config_ApplySelection(&cfg, AMB_MODE_EXCLUSIVE, FALSE, AMB_MODE_EXCLUSIVE, L"asio:MiniFuse");
+    Check(cfg.mode == AMB_MODE_EXCLUSIVE, "exclusive ignores asio device");
+    Check(!wcscmp(cfg.asio_driver, L"auto"), "exclusive keeps asio driver");
+
+    memset(&cfg, 0, sizeof(cfg));
+    wcscpy_s(cfg.asio_driver, 128, L"auto");
+    Config_ApplySelection(&cfg, AMB_MODE_ASIO, TRUE, AMB_MODE_ASIO, L"asio:MiniFuse");
+    Check(cfg.mode == AMB_MODE_ASIO, "asio device keeps asio mode");
+    Check(!wcscmp(cfg.asio_driver, L"MiniFuse"), "asio device prefix removed");
+
+    memset(&cfg, 0, sizeof(cfg));
+    wcscpy_s(cfg.asio_driver, 128, L"auto");
+    Config_ApplySelection(&cfg, AMB_MODE_EXCLUSIVE, TRUE, AMB_MODE_MONITOR, L"wasapi:{x}");
+    Check(cfg.mode == AMB_MODE_MONITOR, "registry monitor mode wins");
+    Check(cfg.wasapi_device[0] == 0, "registry monitor ignores device");
+}
+
 int main(void)
 {
     TestFormat();
     TestRing();
+    TestConfigSelection();
     if (failures) {
         printf("%d unit test(s) failed\n", failures);
         return 1;
